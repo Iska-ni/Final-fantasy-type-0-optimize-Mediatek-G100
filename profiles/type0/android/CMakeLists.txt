@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(type0shell LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+add_library(type0shell SHARED cpp/shell.cpp)
+target_compile_options(type0shell PRIVATE -Wall -Wextra -fno-omit-frame-pointer -funwind-tables)
+target_link_libraries(type0shell PRIVATE vulkan android log)

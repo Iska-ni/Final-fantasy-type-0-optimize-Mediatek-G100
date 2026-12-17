@@ -1,0 +1,49 @@
+name: Android build (framework, ARM64)
+
+# Cross-compiles the reusable framework core and tools for arm64-v8a. No APK is
+# produced yet: the Type-0 host app does not exist (milestone 1). The APK packaging
+# job is added when profiles/type0/host exists. Never packages game assets.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arm64-framework:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: 'Install the Android NDK (pinned upstream, 28.2.13676358)'
+        run: |
+          set -eu
+          ndk="${ANDROID_HOME}/ndk/28.2.13676358"
+          if [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            # Fixed block of "y" answers; `yes |` dies with SIGPIPE under pipefail.
+            answers="$(printf 'y\n%.0s' $(seq 1 100))"
+            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install 'ndk;28.2.13676358' <<< "$answers" > sdk-install.log 2>&1 \
+              || { echo "sdkmanager failed:"; tail -n 40 sdk-install.log | tr '\r' '\n'; exit 1; }
+          fi
+          test -f "$ndk/build/cmake/android.toolchain.cmake"
+          echo "ANDROID_NDK=$ndk" >> "$GITHUB_ENV"
+      - name: Configure (arm64-v8a, API 29)
+        run: >-
+          cmake -S . -B out/android-arm64 -G Ninja
+          -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake"
+          -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29
+          -DPSPRECOMP_PROFILE="" -DPSPRECOMP_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build out/android-arm64 -j2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: framework-arm64-tools
+          path: |
+            out/android-arm64/psp_analyze
+            out/android-arm64/psp_recomp
+            out/android-arm64/dump_function
+          if-no-files-found: warn

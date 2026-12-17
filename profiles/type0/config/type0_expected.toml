@@ -1,0 +1,19 @@
+# Identities for the Type-0 profile. Values below are measured from the user's image
+# (see docs/DISC_AUDIT.md). Hashes stay empty until measured. Never invent values.
+
+[original_discs]
+disc1_id = "NPJH-50443"
+disc2_id = "NPJH-50444"
+
+[supplied_image]
+size_bytes = 3158902784
+volume_id = "TYPE_0"
+param_sfo_disc_id = "NPJH50443"
+param_sfo_disc_number = 1
+param_sfo_disc_total = 2
+param_sfo_disc_version = "1.01"
+eboot_path = "PSP_GAME/SYSDIR/EBOOT.BIN"
+eboot_size = 5044561
+eboot_magic = "ELF"
+# image_sha256 = ""
+# eboot_sha256 = ""

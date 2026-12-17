@@ -1,0 +1,121 @@
+name: Type-0 ARM64 compile benchmark (PRIVATE repo only)
+
+# Put this file in your PRIVATE repo at .github/workflows/. It needs a release in that private repo
+# (tag from the input below) with the extracted EBOOT.BIN attached as an asset.
+#
+# What it does: builds psp_recomp from the public framework repo, generates C++ from the EBOOT on the
+# runner, compiles a sample of the generated units with the Android NDK's ARM64 compiler, and uploads
+# ONLY a timing CSV (unit name, sizes, seconds, MB). Compiler output is discarded because it would
+# quote generated, game-derived source. Nothing game-derived is uploaded or printed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      framework_repo:
+        description: Public framework repo (owner/name)
+        required: true
+        default: Iska-ni/Final-fantasy-type-0-Recomp-optimize-for-Mediatek-G100-only
+      framework_ref:
+        description: Branch or tag of the framework repo
+        required: true
+        default: main
+      eboot_release_tag:
+        description: Release tag in THIS repo that holds EBOOT.BIN
+        required: true
+        default: inputs
+      units_per_shard:
+        description: Units compiled per shard (0 = all assigned units)
+        required: true
+        default: '6'
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ inputs.framework_repo }}
+          ref: ${{ inputs.framework_ref }}
+          path: framework
+          persist-credentials: false
+      - name: Install the Android NDK
+        run: |
+          set -eu
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          answers="$(printf 'y\n%.0s' $(seq 1 100))"
+          "$sdkmanager" --install 'ndk;28.2.13676358' <<< "$answers" > sdk-install.log 2>&1 \
+            || { echo "sdkmanager failed; last lines:"; tail -n 30 sdk-install.log | tr '\r' '\n'; exit 1; }
+          test -x "$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
+          echo "NDK=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Download EBOOT.BIN from this private repo's release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/in"
+          gh release download "${{ inputs.eboot_release_tag }}" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'EBOOT.BIN' --dir "$RUNNER_TEMP/in"
+          ls -l "$RUNNER_TEMP/in/EBOOT.BIN" | awk '{print "EBOOT.BIN size:", $5}'
+      - name: Build psp_recomp
+        run: |
+          set -eu
+          cmake -S framework -B build -G Ninja -DPSPRECOMP_PROFILE="" -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target psp_recomp -j2
+          echo "RECOMP=$(find build -name psp_recomp -type f | head -1)" >> "$GITHUB_ENV"
+      - name: Generate C++ (kept on the runner only)
+        run: |
+          set -eu
+          "$RECOMP" "$RUNNER_TEMP/in/EBOOT.BIN" --auto "$RUNNER_TEMP/gen" > gen.log 2>&1 \
+            || { echo "generation failed; last lines:"; tail -n 8 gen.log; exit 1; }
+          tail -n 9 gen.log
+          ls "$RUNNER_TEMP"/gen/generated_unit_*.cpp | wc -l > "units-${{ matrix.shard }}.txt"
+      - name: Compile sample with the NDK ARM64 compiler (timing only)
+        run: |
+          set -eu
+          python3 framework/profiles/type0/scripts/time_compile.py \
+            --cxx "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++" \
+            --gen "$RUNNER_TEMP/gen" --include "$GITHUB_WORKSPACE/framework/include" \
+            --flags "-O1 -std=c++20 -fPIC" \
+            --shard ${{ matrix.shard }} --shards 8 --limit ${{ inputs.units_per_shard }} \
+            --out "timing-${{ matrix.shard }}.csv"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: timing-${{ matrix.shard }}
+          path: |
+            timing-${{ matrix.shard }}.csv
+            units-${{ matrix.shard }}.txt
+          if-no-files-found: warn
+      - name: Delete generated game-derived files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gen" "$RUNNER_TEMP/in"
+
+  summary:
+    needs: bench
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ inputs.framework_repo }}
+          ref: ${{ inputs.framework_ref }}
+          path: framework
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: timing-*
+          merge-multiple: true
+          path: timing
+      - name: Summarize
+        run: |
+          set -eu
+          total="$(cat timing/units-0.txt 2>/dev/null || echo 0)"
+          python3 framework/profiles/type0/scripts/summarize_timing.py "$total" timing/timing-*.csv | tee -a "$GITHUB_STEP_SUMMARY"

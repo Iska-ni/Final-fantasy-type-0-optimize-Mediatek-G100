@@ -1,0 +1,98 @@
+name: Type-0 shell APK
+
+# Builds the Android shell APK (Vulkan surface, ISO picker, logging to
+# /storage/emulated/0/fftype0). No game data and no recompiled game code. Public-safe.
+
+on:
+  push:
+    paths:
+      - 'profiles/type0/android/**'
+      - '.github/workflows/type0-apk.yml'
+  pull_request:
+    paths:
+      - 'profiles/type0/android/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check that all files the build needs are in the repo
+        run: |
+          set -eu
+          d=profiles/type0/android
+          missing=0
+          for f in AndroidManifest.xml CMakeLists.txt build_apk.sh cpp/shell.cpp res/values/strings.xml \
+                   java/app/type0/shell/MainActivity.java java/app/type0/shell/NativeBridge.java \
+                   java/app/type0/shell/Watchdog.java java/app/type0/shell/Logger.java \
+                   java/app/type0/shell/IsoProbe.java java/app/type0/shell/WatchdogLogic.java; do
+            if [ ! -f "$d/$f" ]; then echo "MISSING: $d/$f"; missing=1; fi
+          done
+          if [ "$missing" = 1 ]; then echo "Upload the missing files and run again."; exit 1; fi
+          echo "All required files present."
+      - name: Pure-Java tests (optional, does not block the APK)
+        continue-on-error: true
+        run: bash profiles/type0/android/tests/run_java_tests.sh
+      - name: Install the pinned Android toolchain
+        run: |
+          set -eu
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          answers="$(printf 'y\n%.0s' $(seq 1 100))"
+          "$sdkmanager" --licenses <<< "$answers" > /dev/null 2>&1 || echo "license step returned non-zero (continuing)"
+          "$sdkmanager" --install 'ndk;28.2.13676358' 'platforms;android-35' 'build-tools;35.0.0' <<< "$answers" > sdk-install.log 2>&1 \
+            || { echo "sdkmanager failed; last lines:"; tail -n 40 sdk-install.log | tr '\r' '\n' | tail -n 40; exit 1; }
+          tail -n 3 sdk-install.log | tr '\r' '\n' | tail -n 3
+          test -f "$ANDROID_HOME/ndk/28.2.13676358/build/cmake/android.toolchain.cmake" || { echo "NDK toolchain file missing after install"; ls "$ANDROID_HOME/ndk" || true; exit 1; }
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS_DIR=$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
+      - name: Build libtype0shell.so (arm64-v8a, API 29)
+        run: |
+          set -euo pipefail
+          cmake -S profiles/type0/android -B out/type0-shell -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DCMAKE_BUILD_TYPE=Release
+          cmake --build out/type0-shell
+      - name: Package the APK
+        env:
+          KEYSTORE_B64: ${{ secrets.TYPE0_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.TYPE0_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.TYPE0_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/type0.keystore"
+            export KEYSTORE="$RUNNER_TEMP/type0.keystore"
+          fi
+          bash profiles/type0/android/build_apk.sh out/type0-shell out/type0-shell.apk
+      - name: Attach the APK to a GitHub Release (no artifact quota needed)
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          n="${GITHUB_RUN_NUMBER}"
+          cp out/type0-shell.apk "out/type0-shell-${n}.apk"
+          gh release create "shell-build-${n}" "out/type0-shell-${n}.apk" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Type-0 shell build ${n}" \
+            --notes "Shell APK only (no game code). Commit ${GITHUB_SHA}."
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        continue-on-error: true
+        with:
+          name: type0-shell-apk
+          path: out/type0-shell.apk
+          if-no-files-found: error
