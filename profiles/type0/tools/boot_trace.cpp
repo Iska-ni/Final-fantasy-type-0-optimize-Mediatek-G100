@@ -90,7 +90,14 @@ struct World {
     std::map<std::uint32_t, IsoFd> iso_fds;
     std::map<std::uint32_t, std::uint32_t> lwmutex_by_workarea;
     std::map<type0::Uid, std::uint32_t> pending_event_out;
-    std::map<type0::Uid, std::vector<std::uint8_t>> start_args; // argument blocks copied at sceKernelStartThread
+    std::map<type0::Uid, std::vector<std::uint8_t>> start_args;
+    std::map<std::string, std::uint32_t> logged;                 // trace lines written per import
+    struct GeEvent { std::uint32_t list{}, stall{}, id{}, words{}; bool update{}; std::string top; };
+    std::vector<GeEvent> ge_events;
+    std::map<std::uint32_t, std::uint64_t> ge_opcodes;            // opcode -> count over all captured lists
+    std::map<std::uint32_t, std::uint32_t> ge_list_stall;         // list id -> list start address
+    std::uint32_t next_ge_list{1};
+    std::uint64_t ge_total_words{}; // argument blocks copied at sceKernelStartThread
     std::vector<std::string> io_log;
     std::uint32_t next_uid{0x1000};
     std::uint32_t heap{kHeapStart};
@@ -169,6 +176,33 @@ void invent(const std::string &what) {
 }
 
 bool starts_with(const std::string &s, const char *p) { return s.rfind(p, 0) == 0; }
+
+// Scans a GE command list in guest memory: words from `list` up to `end` (or the END command when end==0).
+// Command word layout used: top 8 bits = command number, low 24 bits = parameter.
+void ge_capture(std::uint32_t list, std::uint32_t stall, std::uint32_t id, bool update) {
+    std::map<std::uint32_t, std::uint32_t> hist;
+    std::uint32_t words = 0;
+    auto &m = g.rt->memory();
+    const std::uint32_t limit = 200000;
+    for (std::uint32_t a = list; words < limit && m.contains(a, 4); a += 4) {
+        if (stall != 0 && a >= stall) break;
+        const std::uint32_t op = m.load32(a) >> 24;
+        ++hist[op];
+        ++words;
+        if (stall == 0 && op == 0x0C) break; // END (command number from memory of the GE command set; unverified)
+    }
+    for (const auto &[op, n] : hist) g.ge_opcodes[op] += n;
+    g.ge_total_words += words;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> top(hist.begin(), hist.end());
+    std::sort(top.begin(), top.end(), [](auto &a, auto &b) { return a.second > b.second; });
+    std::string t;
+    for (std::size_t i = 0; i < top.size() && i < 10; ++i) {
+        char b[40];
+        std::snprintf(b, sizeof b, "%02X:%u ", top[i].first, top[i].second);
+        t += b;
+    }
+    g.ge_events.push_back({list, stall, id, words, update, t});
+}
 
 // The fake kernel. Returns true when the call was handled specially.
 void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub_pc) {
@@ -268,6 +302,35 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
         const auto res = g.sched.delay(r[4]);
         g.blocked = res.blocked;
         invent("scheduler: delays use virtual time driven by an assumed 250 interpreted instructions per microsecond; the *CB variants do not run callbacks");
+    } else if (n == "sceDisplayWaitVblankStart" || n == "sceDisplayWaitVblankStartCB" ||
+               (imp.library == "sceDisplay" && (imp.nid == 0x984C27E7u || imp.nid == 0x46F186C3u))) {
+        // Blocks until the next vertical blank. ASSUMED: 60 Hz, period 16,667 us. The two unnamed NIDs are treated as
+        // WaitVblankStart / WaitVblankStartCB because they are called once per frame with no arguments (unverified).
+        const std::uint64_t period = 16667;
+        const std::uint64_t now = g.sched.now();
+        const auto res = g.sched.delay((now / period + 1) * period - now);
+        g.blocked = res.blocked;
+        invent("sceDisplay:0x984C27E7 and 0x46F186C3 treated as wait-for-vblank at an assumed 60 Hz (period 16,667 us); NOT verified");
+    } else if (n == "sceGeListEnQueue" || n == "sceGeListEnQueueHead") {
+        const std::uint32_t id = g.next_ge_list++;
+        g.ge_list_stall[id] = r[4];
+        ge_capture(r[4], r[5], id, false);
+        ret(id);
+        invent("sceGe*: command lists are captured (counted) but never executed; syncs return at once; GE callbacks are never invoked");
+    } else if (n == "sceGeListUpdateStallAddr") {
+        auto it = g.ge_list_stall.find(r[4]);
+        if (it != g.ge_list_stall.end()) ge_capture(it->second, r[5], r[4], true);
+    } else if (n == "sceCtrlReadBufferPositive" || n == "sceCtrlPeekBufferPositive") {
+        if (r[4] != 0) {
+            auto &m = g.rt->memory();
+            m.store32(r[4] + 0, static_cast<std::uint32_t>(g.sched.now()));
+            m.store32(r[4] + 4, 0u);            // no buttons
+            m.store8(r[4] + 8, 0x80u);          // analog stick centred
+            m.store8(r[4] + 9, 0x80u);
+            for (std::uint32_t i = 10; i < 16; ++i) m.store8(r[4] + i, 0u);
+        }
+        ret(1);
+        invent("controller: always neutral (no buttons, stick centred); 16-byte SceCtrlData layout assumed");
     } else if (imp.library == "sceAudio" && imp.nid == 0x2D53F36Eu) {
         // Unnamed import. The mixer thread calls it once per 512-sample mix buffer (the buffers are 0x800 bytes
         // apart and the game's SAS grain is 0x200 samples), so it is treated as a blocking audio output that
@@ -569,7 +632,7 @@ bool handle_import(AllegrexContext &ctx, const std::string &label) {
     ++g.call_seq;
     ++g.counts[display];
     if (g.seen.insert(display).second) g.first_seen_order.push_back(display);
-    if (g.trace_lines < 6000) {
+    if (g.call_seq <= 600 || (g.trace_lines < 20000 && ++g.logged[display] <= 60)) {
         g.trace << "#" << g.call_seq << " t=" << g.sched.now() << "us [" << label << "] " << display << " (" << imp.library << ") "
                 << describe_args(ctx) << " ra=" << hex(ctx.gpr[31]) << "\n";
         ++g.trace_lines;
@@ -751,6 +814,15 @@ int main(int argc, char **argv) {
         g.trace << "total interpreted instructions: ~" << total << " of limit " << limit << "; virtual time " << g.sched.now() << " us\n";
         g.trace << "import calls: " << g.call_seq << " (" << g.counts.size() << " distinct of " << imports.size() << ")\n";
         g.trace << "module_start stopped runtime: " << (module_start_stopped ? "yes" : "no") << "\n";
+        g.trace << "\n-- GE command lists captured (never executed) --\n";
+        g.trace << "events: " << g.ge_events.size() << ", words scanned: " << g.ge_total_words << "\n";
+        for (std::size_t i = 0; i < g.ge_events.size() && i < 40; ++i) {
+            const auto &e = g.ge_events[i];
+            g.trace << (e.update ? "update" : "enqueue") << " id=" << e.id << " list=" << hex(e.list) << " stall=" << hex(e.stall) << " words=" << e.words << " top commands (cmd:count) " << e.top << "\n";
+        }
+        g.trace << "opcode totals (cmd:count): ";
+        for (const auto &[op, n] : g.ge_opcodes) g.trace << std::hex << op << std::dec << ":" << n << " ";
+        g.trace << "\n";
         g.trace << "\n-- virtual disc I/O (in order) --\n";
         for (const auto &l : g.io_log) g.trace << l << "\n";
         g.trace << "\n-- notes / stop reasons --\n";

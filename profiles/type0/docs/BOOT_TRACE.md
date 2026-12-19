@@ -29,6 +29,21 @@ An earlier note said the game crashed in thread "CDevSd StreamHandler" because t
 
 With that fixed, the three "CDevSd" threads (StreamHandler, VSYNCHandler, MSECHandler) run, `ThreadManForUser:0x6D212BAC` (arguments: id, 1, no timeout, paired with `sceKernelSignalSema`) is handled as a semaphore wait (identification unverified), and "SQEX FILE READING THREAD" streams from the raw `umd1:` device: it waits for the drive (`sceUmdUser:0x56202973`), seeks, and reads 132 sectors (0x84) at a time. Against the 4 MiB stand-in file it runs past the end of the data and loops, which says nothing about the real image.
 
+## Run 6: first run against the real ISO (on the phone)
+Result: 30,967 import calls, 87 distinct imports (of 341), about 18.8 million interpreted instructions, 473 ms of virtual time.
+
+Measured from the image: `yellow.fsd` starts at sector 2872 (224,148 bytes) and `yellow.pkg` at sector 2982 (3,152,795,648 bytes). The game read the index, then streamed the package through the raw `umd1:` device with 26 seeks and 27 reads, then moved on:
+- `sceUtilityLoadModule` with ids 0x300, 0x301, 0x302 and 0x303 (four modules; they are probably the AV modules, unverified);
+- `scePowerSetClockFrequency630(333, 333, 166)`: the game asks for a 333 MHz CPU clock and a 166 MHz bus;
+- audio, SAS, Atrac3plus and MPEG initialisation, controller sampling set-up, `sceKernelSetGPO`;
+- 31 waits for the display refresh (`sceDisplay:0x984C27E7`), 30 `sceKernelPowerTick` calls, then it released and re-created its graphics state (`sceGeUnsetCallback`, `sceDisplaySetMode`, two `sceGeListUpdateStallAddr`) and read the controller once, which is the start of its frame loop.
+
+It stopped because `user_main` called `sceDisplay:0x46F186C3` 20,000 times: that call is almost certainly the per-frame wait for the display refresh, and the fake kernel returned from it instantly. The newer tool blocks it until the next 60 Hz refresh (assumed period 16,667 microseconds; both NIDs unverified).
+
+Unnamed NIDs hit so far (18): `ThreadManForUser:0xD8199E4C`, `0x19CFF145`, `0x17C1684E`, `0x6D212BAC`, `0x6652B8CA`; `Kernel_Library:0x1FC64E09`, `0x15B6446B`; `sceDisplay:0x46F186C3`, `0x984C27E7`; `sceUmdUser:0x4A9E5E29`, `0x56202973`; `IoFileMgrForUser:0xFF5940B6`, `0x35DBD746`; `scePower:0x34F9C463`; `sceAudio:0x01562BA3`, `0x2D53F36E`; `sceAtrac3plus:0x132F1ECA`; `sceSasCore:0x50A14DFC`.
+
+The tool now also logs the first 60 calls of every import, captures GE command lists (counts of command numbers per list; lists are never executed), and answers controller reads with a neutral state.
+
 ## What this means for the runtime
 - It needs a real **thread scheduler** with priorities, semaphores, lightweight mutexes, event flags, sleep/wake (`sceKernelSleepThreadCB`), delay, and callbacks (power, exit, memory stick, UMD).
 - It needs **file I/O to the user's ISO**: `disc0:` paths with `sceIoGetstat` returning the file's **real start sector**, plus the **raw `umd1:` device** with sector-unit seeks and reads (the package is read this way), offsets above 2 GiB, all served from the picked file.
