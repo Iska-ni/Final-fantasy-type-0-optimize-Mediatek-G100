@@ -1,0 +1,36 @@
+# Headless boot trace (first results)
+
+Tool: `profiles/type0/tools/boot_trace.cpp`. It loads the EBOOT in the framework interpreter (no generated code), answers every import with a small fake kernel, and records what the game asks for, in order. x86-64 container, interpreter only; no real PSP semantics, timing or threads. Output holds import names, arguments and ASCII strings, never code.
+
+## What the game does first (measured)
+Run 2 mounts the real `yellow.fsd` (224,148 bytes; the file itself is not committed) and a size-only `yellow.pkg`.
+
+1. `module_start` (entry 0x08AC17BC) runs about 60 instructions: `sceKernelSetCompiledSdkVersion603_605(0x06030510)`, `sceKernelSetCompilerVersion(0x00040004)`, then creates thread **"user_main"** (entry 0x08AC190C, priority 32, 128 KiB stack) and starts it.
+2. `user_main` creates one memory pool, **"SQEX memory pool"**: 1 block of **18,845,696 bytes** (0x011F9000, about 18.0 MiB). It queries the pool and prints a status line (`name:SQEX memory pool size:56 blocksize:18845696 ...`), which confirms the status struct layout the game reads (size +0, name +4, block size +40, block count +44, free blocks +48).
+3. Creates semaphores ("SQEX memory manager semaphore", "SQEX VOLATILE MEMORY MANAGER SEMA", ...), a 163,840-byte "UserSbrk" block, and calls `sceKernelGetModuleIdByAddress` with its own entry address.
+4. Calls `ThreadManForUser:0x19CFF145` repeatedly with (pointer, pointer to a name, 0x300, 0): looks like lightweight-mutex creation (unverified, the NID is unnamed). `Kernel_Library:0x1FC64E09` and `0x15B6446B` are then called 11 times each in pairs, which looks like lock/unlock (unverified).
+5. Graphics start-up via the GE library, libgu-style: `sceGeEdramGetAddr`, event flag "SceGuSignal", `sceGeSetCallback`, `sceGeListEnQueue/ListSync/DrawSync`; interrupt hookup (`sceKernelRegisterSubIntrHandler`, `EnableSubIntr`); `sceDisplaySetFrameBuf(0, 480, 1, 1)`.
+6. Callbacks: "SQEX POWER CALLBACK", "SQEX EXIT GAME CALLBACK", "MemoryStickCallBack" (`sceIoDevctl("fatms0:", 0x02415821, ...)`), "SQEX UMD CALLBACK" (`sceUmdRegisterUMDCallBack`), `sceUmdCheckMedium`, `sceUmdActivate(1, "disc0:")`.
+7. Starts **"SQEX FILE READING THREAD"** (priority 24, 72 KiB stack) and two more semaphores.
+8. Disc access pattern, repeated for every file: wait for the drive (`sceUmdUser:0x56202973`, status mask 0x20, timeout 1,000,000 microseconds), then open. For `yellow.fsd`: `sceIoGetstat`, `sceIoOpen`, **one `sceIoRead` of the whole file** (224,148 bytes), then two unnamed `IoFileMgrForUser` calls (0xFF5940B6, 0x35DBD746) that look like an asynchronous close followed by a wait (unverified).
+9. For `yellow.pkg`: `sceIoGetstat` (size 3,152,795,648), then it opens the raw device **`umd1:`** and does `sceIoLseek` + `sceIoRead` there. **Controlled experiment:** the fake kernel reported a placeholder start sector (first private word of the stat struct) of 74,565. The game then sought to **74,640 = 74,565 + 75** and read 1 unit. So the game (a) takes the file's start sector from the stat struct and (b) addresses the raw disc in **sectors** (seek in sectors, read count 1). The first request is sector 75 of the package (byte offset 153,600). The trace halts at this read because the package data is not available here.
+10. Before that read the game had also: loaded 4 modules with `sceUtilityLoadModule`, set the clock (`scePowerSetClockFrequency630`), reserved 4 audio channels and initialised SAS (`__sceSasInit` and others), called `sceAtrac3plus:0x132F1ECA`, `sceMpegInit`, `sceCtrlSetSamplingCycle/Mode`, and created 6 threads in total.
+
+Totals of run 2: 4,423 import calls, 71 distinct imports of 341, about 1.3 million interpreted instructions. `user_main` ends up polling with `sceKernelDelayThreadCB` while waiting for the file thread, which is waiting for data.
+
+## What this means for the runtime
+- It needs a real **thread scheduler** with priorities, semaphores, lightweight mutexes, event flags, sleep/wake (`sceKernelSleepThreadCB`), delay, and callbacks (power, exit, memory stick, UMD).
+- It needs **file I/O to the user's ISO**: `disc0:` paths with `sceIoGetstat` returning the file's **real start sector**, plus the **raw `umd1:` device** with sector-unit seeks and reads (the package is read this way), offsets above 2 GiB, all served from the picked file.
+- It needs the **GE and display** libraries (the game uses libgu-style command lists), plus UMD drive-status calls and a status/callback model.
+- Memory: the game takes an 18.0 MiB pool at start-up, so with the 4.6 MiB image the user memory is nearly full. The runtime must provide about 24 MiB of user RAM and honour the allocation order.
+- No unsupported instruction (VFPU or other) was hit before the disc loop.
+
+## Unnamed NIDs hit so far (13, need verified names)
+`ThreadManForUser:0xD8199E4C` (pool status query), `ThreadManForUser:0x19CFF145`, `ThreadManForUser:0x17C1684E`, `Kernel_Library:0x1FC64E09`, `Kernel_Library:0x15B6446B`, `sceDisplay:0x46F186C3`, `sceUmdUser:0x4A9E5E29`, `sceUmdUser:0x56202973`, `IoFileMgrForUser:0xFF5940B6`, `IoFileMgrForUser:0x35DBD746`, `scePower:0x34F9C463`, `sceAudio:0x01562BA3`, `sceAtrac3plus:0x132F1ECA`.
+
+## What the fake kernel invented (nothing below is verified PSP behaviour)
+Thread ids and stacks from a private heap; threads run one at a time to completion with no preemption; blocking calls return success immediately; all `sceKernelCreate*` return fresh ids; `$k0` given a zeroed 256-byte block per thread (the game stores through it); `sceKernelTotalFreeMemSize` reports 16 MiB; a fake clock; `sceUmdGetDriveStat` returns 0x32 (assumed present/ready); unknown disc paths fail with 0x80010002; the pool status struct layout; the stat struct layout (mode at +0, 64-bit size at +8, start sector at +0x40); `sceIoLseek` argument layout; raw `umd` devices open but cannot be read.
+
+## Next
+- Feed real package data. The first requests are at sector 75 of `yellow.pkg` and the game will then follow the index. To see more of the boot, the real sector numbers of `yellow.pkg` in the ISO and the data of the first few megabytes are needed.
+- Or stop tracing and build the runtime pieces already proven necessary (threads, file/raw-disc layer, GE/display), then boot the real code.
