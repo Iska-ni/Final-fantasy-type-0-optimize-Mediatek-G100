@@ -127,6 +127,50 @@ static void test_semaphore_fifo_needs() {
     CHECK(s.sema_count(sem) == 0, "count is 4 - 3 - 1 = 0");
 }
 
+static void test_mutex() {
+    Scheduler s;
+    const Uid a = s.create_thread("a", 0, 16, 0x1000), b = s.create_thread("b", 0, 16, 0x1000);
+    const Uid plain = s.create_mutex("plain", false), rec = s.create_mutex("rec", true);
+    (void)s.start_thread(a, 0, 0);
+    (void)s.start_thread(b, 0, 0);
+    CHECK(s.dispatch() == a, "a runs");
+    CHECK(!s.mutex_lock(plain, 1, std::nullopt).blocked && s.mutex_owner(plain) == a, "a takes the free mutex");
+    CHECK(s.mutex_lock(plain, 1, std::nullopt).value == Scheduler::kWouldBlock, "relocking a non-recursive mutex is an error, not a deadlock");
+    CHECK(!s.mutex_lock(rec, 2, std::nullopt).blocked && !s.mutex_lock(rec, 1, std::nullopt).blocked, "recursive mutex can be taken repeatedly");
+    CHECK(s.mutex_unlock(rec, 3) == kOk && !s.mutex_owner(rec).has_value(), "recursive unlock of the full count frees it");
+    s.yield();
+    CHECK(s.dispatch() == b, "b runs");
+    CHECK(s.mutex_lock(plain, 1, std::nullopt).blocked, "b blocks on a's mutex");
+    CHECK(s.dispatch() == a, "a continues");
+    CHECK(s.mutex_unlock(plain, 1) == kOk, "a unlocks");
+    CHECK(s.mutex_owner(plain) == b && s.thread(b)->state == ThreadState::Ready, "ownership passes to the first waiter");
+    CHECK(s.mutex_unlock(plain, 1) == Scheduler::kWouldBlock, "a no longer owns it, so unlocking fails");
+    s.yield();
+    CHECK(s.dispatch() == b && s.take_resume_value(b) == kOk, "b resumes holding the mutex");
+}
+
+static void test_event_flags() {
+    Scheduler s;
+    const Uid a = s.create_thread("a", 0, 16, 0x1000), b = s.create_thread("b", 0, 16, 0x1000);
+    const Uid ev = s.create_event_flag("ev", 0);
+    (void)s.start_thread(a, 0, 0);
+    (void)s.start_thread(b, 0, 0);
+    CHECK(s.dispatch() == a, "a runs");
+    CHECK(s.event_wait(ev, 0x3, Scheduler::kEvClearBits, std::nullopt).blocked, "AND wait on an empty flag blocks");
+    CHECK(s.dispatch() == b, "b runs");
+    CHECK(s.set_event_flag(ev, 0x1) == kOk && s.thread(a)->state == ThreadState::Waiting, "one of two required bits does not release the AND waiter");
+    CHECK(s.set_event_flag(ev, 0x6) == kOk && s.thread(a)->state == ThreadState::Ready, "all required bits release it");
+    CHECK(s.take_event_pattern(a) == 0x7, "waiter sees the pattern at wake-up");
+    CHECK(s.event_pattern(ev) == 0x4, "clear-bits mode removed only the waited bits");
+    std::uint32_t seen = 0;
+    CHECK(s.event_poll(ev, 0x8, Scheduler::kEvWaitOr, &seen) == Scheduler::kWouldBlock && seen == 0x4, "poll reports the pattern but does not block");
+    CHECK(s.clear_event_flag(ev, 0) == kOk && s.event_pattern(ev) == 0, "clear keeps only the bits in the mask");
+    s.exit_running(0);
+    CHECK(s.dispatch() == a, "a resumes");
+    CHECK(s.event_wait(ev, 0x10, Scheduler::kEvWaitOr, 100).blocked, "OR wait with a timeout blocks");
+    CHECK(s.advance_to_next_timer() && s.dispatch() == a && s.take_resume_value(a) == kErrWaitTimeout, "event wait timeout");
+}
+
 // ----------------------------------------------------------------------- disc tests
 class MemSource final : public ByteSource {
 public:
@@ -331,6 +375,8 @@ int main() {
     test_semaphore_timeout_and_delete();
     test_sleep_wakeup();
     test_semaphore_fifo_needs();
+    test_mutex();
+    test_event_flags();
     test_disc_parse_and_read();
     test_disc_rejects_bad_input();
     test_raw_sectors_beyond_4gib();

@@ -21,6 +21,9 @@ Totals of run 2: 4,423 import calls, 71 distinct imports of 341, about 1.3 milli
 ## Run 3: real scheduler instead of the fake thread handling
 With the tested scheduler in `host/kernel` driving the threads (see `HOST_KERNEL.md`), the trace reaches the same raw-disc read (sector 74,640, 1 sector) after only 406 import calls, 72 distinct imports, about 1.27 million instructions and 5,485 microseconds of virtual time. Without audio pacing the new thread "AUDIO MIXER THREAD" spins and starves the others, which is why audio output has to block. Threads that now appear: user_main (priority 32), "SQEX FILE READING THREAD" (24), "AUDIO MIXER THREAD" (16, entry 0x08B54DC4, 32 KiB stack).
 
+## Run 4: real-ISO mode, mutexes, event flags
+The tool now also treats the unnamed lightweight-mutex calls (create `ThreadManForUser:0x19CFF145`, lock `Kernel_Library:0x1FC64E09`, unlock `Kernel_Library:0x15B6446B`) as mutex operations (identification unverified, based on argument patterns and the lock/unlock pairing) and runs event flags through the scheduler. Against a synthetic ISO it reaches the same raw read and then starts a thread "CDevSd StreamHandler". Running it against the real ISO on a phone is the way to see how far the real data takes the boot.
+
 ## What this means for the runtime
 - It needs a real **thread scheduler** with priorities, semaphores, lightweight mutexes, event flags, sleep/wake (`sceKernelSleepThreadCB`), delay, and callbacks (power, exit, memory stick, UMD).
 - It needs **file I/O to the user's ISO**: `disc0:` paths with `sceIoGetstat` returning the file's **real start sector**, plus the **raw `umd1:` device** with sector-unit seeks and reads (the package is read this way), offsets above 2 GiB, all served from the picked file.

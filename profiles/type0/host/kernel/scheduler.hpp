@@ -22,7 +22,7 @@ namespace type0 {
 using Uid = std::uint32_t;
 
 enum class ThreadState { Dormant, Ready, Running, Waiting, Dead };
-enum class WaitReason { None, Delay, Sleep, Semaphore };
+enum class WaitReason { None, Delay, Sleep, Semaphore, Mutex, EventFlag };
 
 struct ThreadInfo {
     Uid id{};
@@ -40,6 +40,9 @@ struct ThreadInfo {
     int wakeup_count{};
     std::int32_t resume_value{};
     std::int32_t exit_code{};
+    std::uint32_t event_bits{};      // pattern the thread waits for
+    std::uint32_t event_mode{};
+    std::uint32_t event_pattern{};   // pattern seen when the wait ended
     std::int64_t order{};
 };
 
@@ -85,6 +88,31 @@ public:
     std::int32_t sema_signal(Uid id, std::int32_t count);
     std::optional<std::int32_t> sema_count(Uid id) const;
 
+    // --- mutexes (also used for lightweight mutexes) ---
+    Uid create_mutex(const std::string &name, bool recursive);
+    std::int32_t delete_mutex(Uid id);
+    CallResult mutex_lock(Uid id, std::int32_t count, std::optional<std::uint64_t> timeout_us);
+    std::int32_t mutex_trylock(Uid id, std::int32_t count);   // kOk, or kWouldBlock
+    std::int32_t mutex_unlock(Uid id, std::int32_t count);
+    std::optional<Uid> mutex_owner(Uid id) const;
+
+    // --- event flags ---
+    // Wait mode bits (UNVERIFIED, from memory of the SDK): 0x00 all bits, 0x01 any bit, 0x10 clear the
+    // whole pattern when satisfied, 0x20 clear the waited bits when satisfied.
+    static constexpr std::uint32_t kEvWaitOr = 0x01;
+    static constexpr std::uint32_t kEvClearAll = 0x10;
+    static constexpr std::uint32_t kEvClearBits = 0x20;
+    Uid create_event_flag(const std::string &name, std::uint32_t initial);
+    std::int32_t delete_event_flag(Uid id);
+    std::int32_t set_event_flag(Uid id, std::uint32_t bits);
+    std::int32_t clear_event_flag(Uid id, std::uint32_t keep_mask); // pattern &= keep_mask
+    CallResult event_wait(Uid id, std::uint32_t bits, std::uint32_t mode, std::optional<std::uint64_t> timeout_us);
+    std::int32_t event_poll(Uid id, std::uint32_t bits, std::uint32_t mode, std::uint32_t *pattern_out);
+    std::uint32_t take_event_pattern(Uid thread);
+    std::optional<std::uint32_t> event_pattern(Uid id) const;
+
+    static constexpr std::int32_t kWouldBlock = -1; // "cannot complete now"; callers map it to the PSP error code once verified
+
     std::size_t thread_count() const { return threads_.size(); }
 
 private:
@@ -95,6 +123,23 @@ private:
         std::deque<Uid> waiters;
     };
 
+    struct Mutex {
+        std::string name;
+        bool recursive{};
+        std::optional<Uid> owner;
+        std::int32_t count{};
+        std::deque<Uid> waiters;
+    };
+    struct EventFlag {
+        std::string name;
+        std::uint32_t pattern{};
+        std::deque<Uid> waiters;
+    };
+    static bool event_satisfied(std::uint32_t pattern, std::uint32_t bits, std::uint32_t mode);
+    void serve_event(Uid id);
+    void serve_mutex(Uid id);
+    void apply_event_clear(EventFlag &f, std::uint32_t bits, std::uint32_t mode);
+
     ThreadInfo *find(Uid id);
     void make_ready(Uid id, std::int32_t value, bool at_head = false);
     void block_running(WaitReason reason, Uid object, std::int32_t need, std::optional<std::uint64_t> timeout);
@@ -103,6 +148,8 @@ private:
 
     std::map<Uid, ThreadInfo> threads_;
     std::map<Uid, Sema> semas_;
+    std::map<Uid, Mutex> mutexes_;
+    std::map<Uid, EventFlag> events_;
     std::optional<Uid> running_;
     Uid next_uid_{0x1000};
     std::uint64_t now_{0};

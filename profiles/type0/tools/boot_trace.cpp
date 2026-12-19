@@ -17,6 +17,7 @@
 #include "psprecomp/interpreter.hpp"
 #include "psprecomp/nid_registry.hpp"
 #include "psprecomp/runtime.hpp"
+#include "disc_image.hpp"
 #include "scheduler.hpp"
 
 #include <algorithm>
@@ -26,6 +27,7 @@
 #include <deque>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -83,6 +85,10 @@ struct World {
     std::map<std::uint32_t, Fd> fds;
     std::uint32_t next_fd{3};
     bool halt{};
+    struct IsoFd { bool raw{}; type0::DiscFile file; std::uint64_t pos{}; };
+    std::map<std::uint32_t, IsoFd> iso_fds;
+    std::map<std::uint32_t, std::uint32_t> lwmutex_by_workarea;
+    std::map<type0::Uid, std::uint32_t> pending_event_out;
     std::vector<std::string> io_log;
     std::uint32_t next_uid{0x1000};
     std::uint32_t heap{kHeapStart};
@@ -103,6 +109,7 @@ struct World {
 };
 
 World g;
+std::unique_ptr<type0::DiscImage> g_iso;
 
 void dummy_function(Runtime &, AllegrexContext &) {}
 
@@ -189,6 +196,53 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
             g.trace << "    [fake kernel] pool status call NOT filled (uid " << hex(r[4]) << " known=" << (it != g.fpls.end()) << " out=" << hex(r[5]) << ")\n";
         }
         invent("ThreadManForUser:0xD8199E4C: treated as a pool status query with an assumed struct layout (size, name[32], attr, blockSize, numBlocks, freeBlocks, waiters)");
+    } else if (imp.library == "ThreadManForUser" && imp.nid == 0x19CFF145u) {
+        // Unnamed import, treated as lightweight-mutex creation (args: work area, name, attributes, initial count).
+        // ASSUMPTION: attribute bit 0x200 means "recursive".
+        const type0::Uid id = g.sched.create_mutex(peek_string(r[5]), (r[6] & 0x200u) != 0);
+        g.lwmutex_by_workarea[r[4]] = id;
+        if (r[7] != 0) (void)g.sched.mutex_lock(id, static_cast<std::int32_t>(r[7]), std::nullopt);
+        invent("ThreadManForUser:0x19CFF145 treated as lightweight-mutex create (work area, name, attr, count); attr bit 0x200 assumed recursive; NOT verified");
+    } else if (imp.library == "Kernel_Library" && imp.nid == 0x1FC64E09u) {
+        // Unnamed import, treated as lightweight-mutex lock (work area, count, timeout pointer).
+        auto it = g.lwmutex_by_workarea.find(r[4]);
+        if (it != g.lwmutex_by_workarea.end()) {
+            std::optional<std::uint64_t> timeout;
+            if (r[6] != 0) timeout = g.rt->memory().load32(r[6]);
+            const auto res = g.sched.mutex_lock(it->second, static_cast<std::int32_t>(r[5] ? r[5] : 1u), timeout);
+            g.blocked = res.blocked;
+            ret(static_cast<std::uint32_t>(res.value));
+        }
+        invent("Kernel_Library:0x1FC64E09 treated as lightweight-mutex lock (work area, count, timeout ptr); NOT verified");
+    } else if (imp.library == "Kernel_Library" && imp.nid == 0x15B6446Bu) {
+        auto it = g.lwmutex_by_workarea.find(r[4]);
+        if (it != g.lwmutex_by_workarea.end()) ret(static_cast<std::uint32_t>(g.sched.mutex_unlock(it->second, static_cast<std::int32_t>(r[5] ? r[5] : 1u))));
+        invent("Kernel_Library:0x15B6446B treated as lightweight-mutex unlock (work area, count); NOT verified");
+    } else if (n == "sceKernelCreateEventFlag") {
+        ret(g.sched.create_event_flag(peek_string(r[4]), r[6]));
+    } else if (n == "sceKernelDeleteEventFlag") {
+        ret(static_cast<std::uint32_t>(g.sched.delete_event_flag(r[4])));
+    } else if (n == "sceKernelSetEventFlag") {
+        ret(static_cast<std::uint32_t>(g.sched.set_event_flag(r[4], r[5])));
+    } else if (n == "sceKernelClearEventFlag") {
+        ret(static_cast<std::uint32_t>(g.sched.clear_event_flag(r[4], r[5])));
+    } else if (n == "sceKernelPollEventFlag") {
+        std::uint32_t pattern = 0;
+        const std::int32_t res = g.sched.event_poll(r[4], r[5], r[6], &pattern);
+        if (r[7] != 0) g.rt->memory().store32(r[7], pattern);
+        ret(static_cast<std::uint32_t>(res));
+    } else if (n == "sceKernelWaitEventFlag" || n == "sceKernelWaitEventFlagCB") {
+        std::optional<std::uint64_t> timeout;
+        if (r[8] != 0) timeout = g.rt->memory().load32(r[8]);
+        const auto res = g.sched.event_wait(r[4], r[5], r[6], timeout);
+        g.blocked = res.blocked;
+        if (res.blocked) {
+            if (r[7] != 0) g.pending_event_out[g.sched.thread(g.current_thread) ? g.current_thread : 0] = r[7];
+        } else if (r[7] != 0) {
+            g.rt->memory().store32(r[7], g.sched.take_event_pattern(g.current_thread));
+        }
+        ret(static_cast<std::uint32_t>(res.value));
+        invent("event flags: wait mode bits assumed 0x01 any, 0x10 clear all, 0x20 clear waited bits; the pattern is written to the out pointer when the wait ends");
     } else if (n == "sceKernelCreateThread") {
         const std::uint32_t stack_size = r[7] ? r[7] : 0x4000u;
         const type0::Uid id = g.sched.create_thread(peek_string(r[4]), r[5], static_cast<int>(r[6]), stack_size);
@@ -233,7 +287,7 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
         const auto res = g.sched.sema_wait(r[4], static_cast<std::int32_t>(r[5]), timeout);
         g.blocked = res.blocked;
         ret(static_cast<std::uint32_t>(res.value));
-    } else if (starts_with(n, "sceKernelCreate") && n != "sceKernelCreateFpl" && n != "sceKernelCreateSema") {
+    } else if (starts_with(n, "sceKernelCreate") && n != "sceKernelCreateFpl" && n != "sceKernelCreateSema" && n != "sceKernelCreateEventFlag") {
         ret(g.next_uid++);
         invent("sceKernelCreate* objects (semaphores, event flags, mutexes, ...): return a fresh nonzero id");
     } else if (n == "sceKernelAllocPartitionMemory") {
@@ -273,6 +327,93 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
                starts_with(n, "sceKernelLockMutex") || starts_with(n, "sceKernelLockLwMutex")) {
         // A real kernel would block; the fake one returns success and counts repeats per call site.
         invent("blocking calls (Wait*/Sleep*/Receive*/Lock*): return success immediately instead of blocking");
+    } else if (g_iso && (n == "sceIoGetstat" || n == "sceIoOpen" || n == "sceIoRead" || n == "sceIoLseek" ||
+                         n == "sceIoLseek32" || n == "sceIoClose")) {
+        auto &m = g.rt->memory();
+        char line[400];
+        if (n == "sceIoGetstat" || n == "sceIoOpen") {
+            const std::string path = read_cstring(r[4]);
+            const std::string low = lower(path);
+            const bool raw = low == "umd0:" || low == "umd1:";
+            auto file = raw ? std::optional<type0::DiscFile>{} : g_iso->find(path);
+            if (!raw && (!file || file->directory)) {
+                std::snprintf(line, sizeof line, "%s(\"%s\") -> not found", n.c_str(), path.c_str());
+                g.io_log.push_back(line);
+                ret(0x80010002u);
+            } else if (n == "sceIoOpen") {
+                const std::uint32_t fd = g.next_fd++;
+                g.iso_fds[fd] = World::IsoFd{raw, file ? *file : type0::DiscFile{}, 0};
+                std::snprintf(line, sizeof line, "sceIoOpen(\"%s\", flags=%s) -> fd %u%s", path.c_str(), hex(r[5]).c_str(), fd, raw ? " (raw device)" : "");
+                g.io_log.push_back(line);
+                ret(fd);
+            } else {
+                for (std::uint32_t i = 0; i < 0x58; i += 4) m.store32(r[5] + i, 0u);
+                m.store32(r[5] + 0, 0x2000u);                                  // ASSUMED regular-file mode bit
+                m.store32(r[5] + 8, static_cast<std::uint32_t>(file->size));    // ASSUMED 64-bit size at +8
+                m.store32(r[5] + 12, static_cast<std::uint32_t>(file->size >> 32));
+                m.store32(r[5] + 0x40, file->lba);                              // ASSUMED start sector in the first private word
+                std::snprintf(line, sizeof line, "sceIoGetstat(\"%s\") -> size %llu, start sector %u", path.c_str(),
+                    static_cast<unsigned long long>(file->size), file->lba);
+                g.io_log.push_back(line);
+                ret(0);
+            }
+        } else {
+            auto it = g.iso_fds.find(r[4]);
+            if (it == g.iso_fds.end()) {
+                ret(0x80010009u);
+            } else if (n == "sceIoClose") {
+                g.iso_fds.erase(it);
+            } else if (n == "sceIoLseek" || n == "sceIoLseek32") {
+                std::int64_t off;
+                std::uint32_t whence;
+                if (n == "sceIoLseek") {
+                    off = static_cast<std::int64_t>((static_cast<std::uint64_t>(r[7]) << 32) | r[6]);
+                    whence = r[8];
+                } else {
+                    off = static_cast<std::int32_t>(r[5]);
+                    whence = r[6];
+                }
+                const std::int64_t size = it->second.raw ? 0 : static_cast<std::int64_t>(it->second.file.size);
+                const std::int64_t base = whence == 0 ? 0 : (whence == 1 ? static_cast<std::int64_t>(it->second.pos) : size);
+                it->second.pos = static_cast<std::uint64_t>(base + off);
+                ret(static_cast<std::uint32_t>(it->second.pos));
+                ctx.set_gpr(3, static_cast<std::uint32_t>(it->second.pos >> 32));
+                if (g.io_log.size() < 400) {
+                    std::snprintf(line, sizeof line, "%s(fd %u%s, off %lld, whence %u) -> pos %llu", n.c_str(), r[4], it->second.raw ? " raw" : "",
+                        static_cast<long long>(off), whence, static_cast<unsigned long long>(it->second.pos));
+                    g.io_log.push_back(line);
+                }
+            } else { // sceIoRead
+                std::uint32_t result = 0;
+                if (it->second.raw) {
+                    // ASSUMED: raw device positions and counts are in 2048-byte sectors; the result is the sector count.
+                    const std::uint32_t count = std::min<std::uint32_t>(r[6], 4096u);
+                    std::vector<std::uint8_t> buf(static_cast<std::size_t>(count) * type0::kSectorSize);
+                    const std::uint32_t done = g_iso->read_sectors(it->second.pos, count, buf.data());
+                    for (std::size_t i = 0; i < static_cast<std::size_t>(done) * type0::kSectorSize; ++i) m.store8(r[5] + static_cast<std::uint32_t>(i), buf[i]);
+                    it->second.pos += done;
+                    result = done;
+                    if (g.io_log.size() < 400) {
+                        std::snprintf(line, sizeof line, "sceIoRead(raw, sector %llu, count %u) -> %u sectors", static_cast<unsigned long long>(it->second.pos - done), r[6], done);
+                        g.io_log.push_back(line);
+                    }
+                } else {
+                    const std::uint32_t want = std::min<std::uint32_t>(r[6], 32u << 20);
+                    std::vector<std::uint8_t> buf(want);
+                    const std::size_t got = g_iso->read_file(it->second.file, it->second.pos, buf.data(), want);
+                    for (std::size_t i = 0; i < got; ++i) m.store8(r[5] + static_cast<std::uint32_t>(i), buf[i]);
+                    it->second.pos += got;
+                    result = static_cast<std::uint32_t>(got);
+                    if (g.io_log.size() < 400) {
+                        std::snprintf(line, sizeof line, "sceIoRead(%s, offset %llu, size %u) -> %zu bytes", it->second.file.path.c_str(),
+                            static_cast<unsigned long long>(it->second.pos - got), r[6], got);
+                        g.io_log.push_back(line);
+                    }
+                }
+                ret(result);
+            }
+        }
+        invent("real ISO mode: file lookups, reads and raw sector reads come from the supplied ISO; the stat struct layout, 64-bit seek layout and raw-device sector units are ASSUMED (see BOOT_TRACE.md)");
     } else if (n == "sceIoGetstat" || n == "sceIoOpen") {
         const std::string path = read_cstring(r[4]);
         auto it = g.disc.find(lower(path));
@@ -476,6 +617,11 @@ std::uint64_t run_all(std::uint64_t limit) {
         } else if (gc.pending_resume) {
             gc.ctx.set_gpr(2, static_cast<std::uint32_t>(g.sched.take_resume_value(id)));
             gc.pending_resume = false;
+            auto out = g.pending_event_out.find(id);
+            if (out != g.pending_event_out.end()) {
+                g.rt->memory().store32(out->second, g.sched.take_event_pattern(id));
+                g.pending_event_out.erase(out);
+            }
         }
         g.current_thread = id;
         AllegrexContext &ctx = gc.ctx;
@@ -530,8 +676,20 @@ std::uint64_t run_all(std::uint64_t limit) {
 int main(int argc, char **argv) {
     try {
         if (argc < 3) {
-            std::fprintf(stderr, "usage: boot_trace <ELF/PRX> <trace.txt> [max_million_instructions] [yellow.fsd]\n");
+            std::fprintf(stderr, "usage: boot_trace <ELF/PRX> <trace.txt> [max_million_instructions] [yellow.fsd] [--iso image.iso]\n");
             return 2;
+        }
+        for (int i = 1; i + 1 < argc; ++i) {
+            if (std::string(argv[i]) == "--iso") {
+                std::string err;
+                auto src = std::make_shared<type0::FileSource>(argv[i + 1]);
+                if (!src->ok()) throw std::runtime_error(std::string("cannot open ISO: ") + argv[i + 1]);
+                g_iso = type0::DiscImage::open(src, &err);
+                if (!g_iso) throw std::runtime_error("ISO not usable: " + err);
+                for (int j = i; j + 2 < argc; ++j) argv[j] = argv[j + 2];
+                argc -= 2;
+                break;
+            }
         }
         const std::uint64_t limit = (argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 300ull) * 1'000'000ull;
         const std::uint32_t base = kDefaultPspUserLoadBase;

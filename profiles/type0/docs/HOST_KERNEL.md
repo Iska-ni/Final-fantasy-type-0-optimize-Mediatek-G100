@@ -9,7 +9,9 @@ Rules implemented (assumptions, not verified against hardware): lower priority n
 
 Tested (9 scenario checks, and two deliberate code breakages were caught by them): priority and FIFO order, yield and round robin, delay and idle time jump, semaphore block/signal/preemption, timeouts, delete releasing waiters, sleep/wakeup counting, strict FIFO semaphore needs.
 
-Not implemented yet: event flags, lightweight mutexes, mutexes, message boxes and pipes, callbacks, thread suspend/resume, priority changes, real PSP error codes. The error constants in `kernel_errors.hpp` were written from memory and are marked unverified.
+Also implemented since: mutexes (recursive or not, with ownership hand-off to the first waiter and timeouts) and event flags (AND/OR waits, clear modes, timeouts, pattern returned to the waiter). The wait-mode bit values (0x01 any, 0x10 clear all, 0x20 clear waited bits) and the lightweight-mutex attribute bit (0x200 recursive) are written from memory and unverified. Tests grew to 11 scenario checks; breaking the AND/OR logic or the mutex hand-off each makes them fail.
+
+Not implemented yet: message boxes and pipes, callbacks, thread suspend/resume, priority changes, real PSP error codes. The error constants in `kernel_errors.hpp` were written from memory and are marked unverified.
 
 ## Disc image (`disc_image.hpp/.cpp`)
 Read-only ISO9660 over an abstract `ByteSource` (a plain file now; an Android file descriptor later). 64-bit offsets throughout. It gives the game's two disc views: `find()` returns a file's start sector and size (the sector is what the game needs from its file lookup), `read_file()` reads bytes inside a file, and `read_sectors()` serves the raw `umd1:` device in 2048-byte sectors.
@@ -22,6 +24,9 @@ Not covered: multi-extent files, the Joliet/Rock Ridge extensions, `sceIoDread`,
 The boot trace tool now schedules the game's threads with this scheduler instead of running them one after another. Result on the real EBOOT: the same first raw-disc read (sector 74,640 with the placeholder start sector, 1 sector) is reached after 406 import calls, 72 distinct imports, about 1.27 million interpreted instructions and 5,485 microseconds of virtual time. An earlier sequential run needed thousands of polling calls to get there, so the scheduler removes the polling noise.
 
 Findings that only the scheduler could show: the game's **"AUDIO MIXER THREAD"** (priority 16, highest of the game threads) loops forever mixing 512-sample buffers (`sceSasCore:0x50A14DFC`) and handing them to `sceAudio:0x2D53F36E`. If that call returns at once, the mixer starves every other thread. It must block for the time the buffer takes to play. The trace models it as 512 samples at 44.1 kHz = 11,610 microseconds, which is an inference, not a verified value.
+
+## Real ISO mode in `boot_trace`
+`boot_trace ... --iso image.iso` serves `disc0:` lookups and reads and the raw `umd0:/umd1:` device from the real image through `DiscImage` (file stat returns the real start sector; raw seeks and reads use 2048-byte sectors, an assumption). Checked here only against a small synthetic image built from `yellow.fsd` plus a stand-in package: the game looked up the package (start sector 131), sought to 206 = 131 + 75 and read one sector, which was served from the image. With that stand-in data the game then faulted while parsing it (a thread "CDevSd StreamHandler" had started), which is expected with garbage. The next step is running it on the phone against the real ISO.
 
 ## What the runtime still needs (from the trace)
 Lightweight mutexes (the unnamed `Kernel_Library` pair), callbacks, event flags, the memory pools, the GE and display libraries, audio with real timing, the UMD status/wait calls, controller input, and the actual file-system HLE on top of `DiscImage`. None of it runs generated code yet: everything so far executes on the interpreter.

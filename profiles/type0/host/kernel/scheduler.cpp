@@ -114,6 +114,19 @@ void Scheduler::block_running(WaitReason reason, Uid object, std::int32_t need, 
 }
 
 void Scheduler::drop_from_wait_queue(ThreadInfo &t) {
+    if (t.wait == WaitReason::Mutex) {
+        auto it = mutexes_.find(t.wait_object);
+        if (it != mutexes_.end()) {
+            auto &w = it->second.waiters;
+            w.erase(std::remove(w.begin(), w.end(), t.id), w.end());
+        }
+    } else if (t.wait == WaitReason::EventFlag) {
+        auto it = events_.find(t.wait_object);
+        if (it != events_.end()) {
+            auto &w = it->second.waiters;
+            w.erase(std::remove(w.begin(), w.end(), t.id), w.end());
+        }
+    }
     if (t.wait == WaitReason::Semaphore) {
         auto it = semas_.find(t.wait_object);
         if (it != semas_.end()) {
@@ -254,6 +267,180 @@ std::optional<std::int32_t> Scheduler::sema_count(Uid id) const {
     auto it = semas_.find(id);
     if (it == semas_.end()) return std::nullopt;
     return it->second.count;
+}
+
+// ---------------------------------------------------------------------------------- mutexes
+Uid Scheduler::create_mutex(const std::string &name, bool recursive) {
+    const Uid id = next_uid_++;
+    mutexes_[id] = Mutex{name, recursive, std::nullopt, 0, {}};
+    return id;
+}
+
+std::int32_t Scheduler::delete_mutex(Uid id) {
+    auto it = mutexes_.find(id);
+    if (it == mutexes_.end()) return kErrUnknownUid;
+    const std::deque<Uid> waiters = it->second.waiters;
+    mutexes_.erase(it);
+    for (Uid w : waiters) make_ready(w, kErrWaitDeleted);
+    return kOk;
+}
+
+CallResult Scheduler::mutex_lock(Uid id, std::int32_t count, std::optional<std::uint64_t> timeout_us) {
+    auto it = mutexes_.find(id);
+    if (!running_ || it == mutexes_.end()) return {false, kErrUnknownUid};
+    Mutex &m = it->second;
+    if (!m.owner) {
+        m.owner = *running_;
+        m.count = count;
+        return {false, kOk};
+    }
+    if (*m.owner == *running_) {
+        if (!m.recursive) return {false, kWouldBlock}; // locking a non-recursive mutex twice: error (code not verified)
+        m.count += count;
+        return {false, kOk};
+    }
+    m.waiters.push_back(*running_);
+    threads_[*running_].need = count;
+    block_running(WaitReason::Mutex, id, count, timeout_us);
+    return {true, 0};
+}
+
+std::int32_t Scheduler::mutex_trylock(Uid id, std::int32_t count) {
+    auto it = mutexes_.find(id);
+    if (!running_ || it == mutexes_.end()) return kErrUnknownUid;
+    Mutex &m = it->second;
+    if (!m.owner) {
+        m.owner = *running_;
+        m.count = count;
+        return kOk;
+    }
+    if (*m.owner == *running_ && m.recursive) {
+        m.count += count;
+        return kOk;
+    }
+    return kWouldBlock;
+}
+
+void Scheduler::serve_mutex(Uid id) {
+    Mutex &m = mutexes_[id];
+    if (m.owner || m.waiters.empty()) return;
+    const Uid w = m.waiters.front();
+    m.waiters.pop_front();
+    m.owner = w;
+    m.count = threads_[w].need;
+    make_ready(w, kOk);
+}
+
+std::int32_t Scheduler::mutex_unlock(Uid id, std::int32_t count) {
+    auto it = mutexes_.find(id);
+    if (!running_ || it == mutexes_.end()) return kErrUnknownUid;
+    Mutex &m = it->second;
+    if (!m.owner || *m.owner != *running_ || m.count < count) return kWouldBlock; // not the owner: error (code not verified)
+    m.count -= count;
+    if (m.count == 0) {
+        m.owner.reset();
+        serve_mutex(id);
+    }
+    return kOk;
+}
+
+std::optional<Uid> Scheduler::mutex_owner(Uid id) const {
+    auto it = mutexes_.find(id);
+    return it == mutexes_.end() ? std::nullopt : it->second.owner;
+}
+
+// ------------------------------------------------------------------------------ event flags
+Uid Scheduler::create_event_flag(const std::string &name, std::uint32_t initial) {
+    const Uid id = next_uid_++;
+    events_[id] = EventFlag{name, initial, {}};
+    return id;
+}
+
+std::int32_t Scheduler::delete_event_flag(Uid id) {
+    auto it = events_.find(id);
+    if (it == events_.end()) return kErrUnknownUid;
+    const std::deque<Uid> waiters = it->second.waiters;
+    events_.erase(it);
+    for (Uid w : waiters) make_ready(w, kErrWaitDeleted);
+    return kOk;
+}
+
+bool Scheduler::event_satisfied(std::uint32_t pattern, std::uint32_t bits, std::uint32_t mode) {
+    return (mode & kEvWaitOr) ? (pattern & bits) != 0 : (pattern & bits) == bits;
+}
+
+void Scheduler::apply_event_clear(EventFlag &f, std::uint32_t bits, std::uint32_t mode) {
+    if (mode & kEvClearAll) f.pattern = 0;
+    else if (mode & kEvClearBits) f.pattern &= ~bits;
+}
+
+void Scheduler::serve_event(Uid id) {
+    EventFlag &f = events_[id];
+    for (auto it = f.waiters.begin(); it != f.waiters.end();) {
+        ThreadInfo &t = threads_[*it];
+        if (event_satisfied(f.pattern, t.event_bits, t.event_mode)) {
+            t.event_pattern = f.pattern;
+            apply_event_clear(f, t.event_bits, t.event_mode);
+            const Uid w = *it;
+            it = f.waiters.erase(it);
+            make_ready(w, kOk);
+        } else {
+            ++it;
+        }
+    }
+}
+
+std::int32_t Scheduler::set_event_flag(Uid id, std::uint32_t bits) {
+    auto it = events_.find(id);
+    if (it == events_.end()) return kErrUnknownUid;
+    it->second.pattern |= bits;
+    serve_event(id);
+    return kOk;
+}
+
+std::int32_t Scheduler::clear_event_flag(Uid id, std::uint32_t keep_mask) {
+    auto it = events_.find(id);
+    if (it == events_.end()) return kErrUnknownUid;
+    it->second.pattern &= keep_mask;
+    return kOk;
+}
+
+CallResult Scheduler::event_wait(Uid id, std::uint32_t bits, std::uint32_t mode, std::optional<std::uint64_t> timeout_us) {
+    auto it = events_.find(id);
+    if (!running_ || it == events_.end()) return {false, kErrUnknownUid};
+    EventFlag &f = it->second;
+    ThreadInfo &t = threads_[*running_];
+    if (event_satisfied(f.pattern, bits, mode)) {
+        t.event_pattern = f.pattern;
+        apply_event_clear(f, bits, mode);
+        return {false, kOk};
+    }
+    t.event_bits = bits;
+    t.event_mode = mode;
+    f.waiters.push_back(*running_);
+    block_running(WaitReason::EventFlag, id, 0, timeout_us);
+    return {true, 0};
+}
+
+std::int32_t Scheduler::event_poll(Uid id, std::uint32_t bits, std::uint32_t mode, std::uint32_t *pattern_out) {
+    auto it = events_.find(id);
+    if (it == events_.end()) return kErrUnknownUid;
+    EventFlag &f = it->second;
+    if (pattern_out != nullptr) *pattern_out = f.pattern;
+    if (!event_satisfied(f.pattern, bits, mode)) return kWouldBlock;
+    apply_event_clear(f, bits, mode);
+    return kOk;
+}
+
+std::uint32_t Scheduler::take_event_pattern(Uid thread) {
+    ThreadInfo *t = find(thread);
+    return t == nullptr ? 0u : t->event_pattern;
+}
+
+std::optional<std::uint32_t> Scheduler::event_pattern(Uid id) const {
+    auto it = events_.find(id);
+    if (it == events_.end()) return std::nullopt;
+    return it->second.pattern;
 }
 
 } // namespace type0
