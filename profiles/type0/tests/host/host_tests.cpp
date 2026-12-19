@@ -1,0 +1,343 @@
+// Tests for the Type-0 host kernel layer (scheduler, disc image). Synthetic data only.
+#include "disc_image.hpp"
+#include "kernel_errors.hpp"
+#include "scheduler.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <algorithm>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace type0;
+
+static int g_failures = 0;
+#define CHECK(cond, msg)                                                          \
+    do {                                                                          \
+        if (!(cond)) {                                                            \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, msg);    \
+            ++g_failures;                                                         \
+        }                                                                         \
+    } while (0)
+
+// ------------------------------------------------------------------ scheduler tests
+static void test_priority_and_fifo() {
+    Scheduler s;
+    const Uid a = s.create_thread("a", 0x100, 20, 0x1000);
+    const Uid b = s.create_thread("b", 0x200, 10, 0x1000);
+    const Uid c = s.create_thread("c", 0x300, 20, 0x1000);
+    CHECK(s.start_thread(a, 0, 0) == kOk && s.start_thread(b, 0, 0) == kOk && s.start_thread(c, 0, 0) == kOk, "start");
+    CHECK(s.dispatch() == b, "highest priority (lowest number) runs first");
+    s.exit_running(0);
+    CHECK(s.dispatch() == a, "equal priority is first come first served");
+    s.yield();
+    CHECK(s.dispatch() == c, "yield sends the thread to the tail");
+    s.yield();
+    CHECK(s.dispatch() == a, "round robin continues");
+    CHECK(s.thread(b)->state == ThreadState::Dead, "exited thread is dead");
+}
+
+static void test_delay_and_idle() {
+    Scheduler s;
+    const Uid t = s.create_thread("t", 0, 16, 0x1000);
+    (void)s.start_thread(t, 0, 0);
+    CHECK(s.dispatch() == t, "t runs");
+    const auto r = s.delay(1000);
+    CHECK(r.blocked, "delay blocks");
+    CHECK(!s.dispatch().has_value(), "nothing ready while delayed");
+    CHECK(!s.idle_deadlock(), "a timer is pending, so not deadlocked");
+    CHECK(s.advance_to_next_timer() && s.now() == 1000, "idle jumps to the timer");
+    CHECK(s.dispatch() == t && s.take_resume_value(t) == kOk, "thread resumes with success");
+}
+
+static void test_semaphore_block_signal_preempt() {
+    Scheduler s;
+    const Uid lo = s.create_thread("lo", 0, 30, 0x1000);
+    const Uid hi = s.create_thread("hi", 0, 10, 0x1000);
+    const Uid sem = s.create_sema("sem", 0, 5);
+    (void)s.start_thread(hi, 0, 0);
+    CHECK(s.dispatch() == hi, "hi runs");
+    CHECK(s.sema_wait(sem, 1, std::nullopt).blocked, "hi blocks on an empty semaphore");
+    (void)s.start_thread(lo, 0, 0);
+    CHECK(s.dispatch() == lo, "lo runs while hi waits");
+    CHECK(s.sema_signal(sem, 1) == kOk, "signal");
+    CHECK(s.thread(hi)->state == ThreadState::Ready, "hi is ready after the signal");
+    CHECK(s.preempt_requested(), "hi outranks the running lo, preemption requested");
+    s.preempt();
+    CHECK(s.dispatch() == hi && s.take_resume_value(hi) == kOk, "hi resumes with success");
+    CHECK(s.sema_count(sem) == 0, "the unit was consumed by the waiter");
+    s.exit_running(0);
+    CHECK(s.dispatch() == lo, "preempted lo continues");
+}
+
+static void test_semaphore_timeout_and_delete() {
+    Scheduler s;
+    const Uid t = s.create_thread("t", 0, 16, 0x1000);
+    const Uid u = s.create_thread("u", 0, 17, 0x1000);
+    const Uid sem = s.create_sema("sem", 0, 5);
+    (void)s.start_thread(t, 0, 0);
+    (void)s.start_thread(u, 0, 0);
+    CHECK(s.dispatch() == t, "t runs");
+    CHECK(s.sema_wait(sem, 1, 500).blocked, "timed wait blocks");
+    CHECK(s.dispatch() == u, "u runs");
+    CHECK(s.sema_wait(sem, 1, std::nullopt).blocked, "untimed wait blocks");
+    CHECK(s.advance_to_next_timer() && s.now() == 500, "timer fires");
+    CHECK(s.dispatch() == t && s.take_resume_value(t) == kErrWaitTimeout, "timed waiter gets the timeout error");
+    s.exit_running(0);
+    CHECK(s.delete_sema(sem) == kOk, "delete");
+    CHECK(s.dispatch() == u && s.take_resume_value(u) == kErrWaitDeleted, "remaining waiter is released with the delete error");
+    CHECK(s.sema_signal(sem, 1) == kErrUnknownUid, "deleted semaphore is gone");
+}
+
+static void test_sleep_wakeup() {
+    Scheduler s;
+    const Uid t = s.create_thread("t", 0, 16, 0x1000);
+    (void)s.start_thread(t, 0, 0);
+    CHECK(s.dispatch() == t, "t runs");
+    CHECK(s.wakeup(t) == kOk, "wakeup before sleep is counted");
+    CHECK(!s.sleep().blocked, "sleep returns at once after a prior wakeup");
+    CHECK(s.sleep().blocked, "next sleep blocks");
+    CHECK(!s.dispatch().has_value(), "sleeping thread is not runnable");
+    CHECK(s.idle_deadlock(), "a sleeper with no timer and no one to wake it is a deadlock");
+    CHECK(s.wakeup(t) == kOk, "wakeup");
+    CHECK(s.dispatch() == t && s.take_resume_value(t) == kOk, "woken");
+}
+
+static void test_semaphore_fifo_needs() {
+    Scheduler s;
+    const Uid a = s.create_thread("a", 0, 16, 0x1000), b = s.create_thread("b", 0, 16, 0x1000);
+    const Uid c = s.create_thread("c", 0, 16, 0x1000);
+    const Uid sem = s.create_sema("sem", 0, 10);
+    (void)s.start_thread(a, 0, 0);
+    (void)s.start_thread(b, 0, 0);
+    (void)s.start_thread(c, 0, 0);
+    CHECK(s.dispatch() == a, "a");
+    (void)s.sema_wait(sem, 3, std::nullopt);
+    CHECK(s.dispatch() == b, "b");
+    (void)s.sema_wait(sem, 1, std::nullopt);
+    CHECK(s.dispatch() == c, "c runs and signals");
+    (void)s.sema_signal(sem, 2);
+    CHECK(s.thread(a)->state == ThreadState::Waiting && s.thread(b)->state == ThreadState::Waiting,
+        "strict FIFO: b (needs 1) does not overtake a (needs 3)");
+    (void)s.sema_signal(sem, 2);
+    CHECK(s.thread(a)->state == ThreadState::Ready && s.thread(b)->state == ThreadState::Ready, "both released once enough is available");
+    CHECK(s.sema_count(sem) == 0, "count is 4 - 3 - 1 = 0");
+}
+
+// ----------------------------------------------------------------------- disc tests
+class MemSource final : public ByteSource {
+public:
+    explicit MemSource(std::vector<std::uint8_t> d) : data_(std::move(d)) {}
+    std::uint64_t size() const override { return data_.size(); }
+    std::size_t read(std::uint64_t off, void *dst, std::size_t len) const override {
+        if (off >= data_.size()) return 0;
+        len = static_cast<std::size_t>(std::min<std::uint64_t>(len, data_.size() - off));
+        std::memcpy(dst, &data_[off], len);
+        return len;
+    }
+
+private:
+    std::vector<std::uint8_t> data_;
+};
+
+// Virtual 6 GiB image: the first four bytes of every sector hold that sector's number (little endian),
+// the rest is zero. Used to prove 64-bit sector addressing.
+class PatternSource final : public ByteSource {
+public:
+    std::uint64_t size() const override { return 6ull << 30; }
+    std::size_t read(std::uint64_t off, void *dst, std::size_t len) const override {
+        if (off >= size()) return 0;
+        len = static_cast<std::size_t>(std::min<std::uint64_t>(len, size() - off));
+        auto *p = static_cast<std::uint8_t *>(dst);
+        for (std::size_t i = 0; i < len; ++i) {
+            const std::uint64_t pos = off + i;
+            const std::uint64_t sector = pos / 2048;
+            const std::uint64_t within = pos % 2048;
+            p[i] = within < 4 ? static_cast<std::uint8_t>(sector >> (8 * within)) : 0;
+        }
+        return len;
+    }
+};
+
+struct DirNode {
+    std::map<std::string, DirNode> dirs;
+    std::map<std::string, std::pair<std::vector<std::uint8_t>, std::uint64_t>> files; // data, declared size (0 = data size)
+    std::uint32_t lba{};
+    std::uint32_t size{kSectorSize};
+};
+
+static void put32(std::vector<std::uint8_t> &v, std::size_t o, std::uint32_t x) {
+    for (int i = 0; i < 4; ++i) v[o + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(x >> (8 * i));
+}
+
+static std::vector<std::uint8_t> record(const std::string &name, std::uint32_t lba, std::uint32_t size, bool dir) {
+    std::size_t len = 33 + name.size();
+    if (len & 1) ++len;
+    std::vector<std::uint8_t> r(len, 0);
+    r[0] = static_cast<std::uint8_t>(len);
+    put32(r, 2, lba);
+    put32(r, 10, size);
+    r[25] = dir ? 2 : 0;
+    r[32] = static_cast<std::uint8_t>(name.size());
+    std::memcpy(&r[33], name.data(), name.size());
+    return r;
+}
+
+static std::vector<std::uint8_t> build_iso(const std::map<std::string, std::pair<std::vector<std::uint8_t>, std::uint64_t>> &files) {
+    DirNode root;
+    for (const auto &[path, f] : files) {
+        DirNode *d = &root;
+        std::size_t start = 0, slash;
+        while ((slash = path.find('/', start)) != std::string::npos) {
+            d = &d->dirs[path.substr(start, slash - start)];
+            start = slash + 1;
+        }
+        d->files[path.substr(start)] = f;
+    }
+    std::uint32_t next = 18;
+    std::vector<DirNode *> order;
+    std::vector<DirNode *> stack{&root};
+    while (!stack.empty()) {
+        DirNode *d = stack.back();
+        stack.pop_back();
+        d->lba = next++;
+        order.push_back(d);
+        for (auto &[n, c] : d->dirs) stack.push_back(&c);
+    }
+    std::vector<std::pair<const std::vector<std::uint8_t> *, std::uint32_t>> payloads;
+    std::function<void(DirNode &)> place = [&](DirNode &d) {
+        for (auto &[n, f] : d.files) {
+            (void)n;
+            payloads.push_back({&f.first, next});
+            next += static_cast<std::uint32_t>(std::max<std::size_t>(1, (f.first.size() + kSectorSize - 1) / kSectorSize));
+        }
+        for (auto &[n, c] : d.dirs) place(c);
+    };
+    // second pass assigns file lbas and builds directory sectors
+    std::map<const std::vector<std::uint8_t> *, std::uint32_t> file_lba;
+    place(root);
+    for (auto &p : payloads) file_lba[p.first] = p.second;
+    std::vector<std::uint8_t> img(static_cast<std::size_t>(next) * kSectorSize, 0);
+    std::function<void(DirNode &, std::uint32_t)> write_dir = [&](DirNode &d, std::uint32_t parent_lba) {
+        std::vector<std::uint8_t> sector;
+        auto add = [&](const std::vector<std::uint8_t> &r) { sector.insert(sector.end(), r.begin(), r.end()); };
+        add(record(std::string(1, '\0'), d.lba, kSectorSize, true));
+        add(record(std::string(1, '\1'), parent_lba, kSectorSize, true));
+        for (auto &[n, c] : d.dirs) add(record(n, c.lba, kSectorSize, true));
+        for (auto &[n, f] : d.files) {
+            const std::uint64_t declared = f.second ? f.second : f.first.size();
+            add(record(n + ";1", file_lba[&f.first], static_cast<std::uint32_t>(declared), false));
+        }
+        std::memcpy(&img[static_cast<std::size_t>(d.lba) * kSectorSize], sector.data(), sector.size());
+        for (auto &[n, c] : d.dirs) write_dir(c, d.lba);
+    };
+    write_dir(root, root.lba);
+    for (auto &p : payloads) std::memcpy(&img[static_cast<std::size_t>(p.second) * kSectorSize], p.first->data(), p.first->size());
+    std::uint8_t *pvd = &img[16 * kSectorSize];
+    pvd[0] = 1;
+    std::memcpy(pvd + 1, "CD001", 5);
+    std::memcpy(pvd + 40, "TESTVOL", 7);
+    auto rec = record(std::string(1, '\0'), root.lba, kSectorSize, true);
+    std::memcpy(pvd + 156, rec.data(), std::min<std::size_t>(rec.size(), 34));
+    return img;
+}
+
+static void test_disc_parse_and_read() {
+    std::vector<std::uint8_t> boot(5000);
+    for (std::size_t i = 0; i < boot.size(); ++i) boot[i] = static_cast<std::uint8_t>(i * 7);
+    std::map<std::string, std::pair<std::vector<std::uint8_t>, std::uint64_t>> files;
+    files["PSP_GAME/SYSDIR/EBOOT.BIN"] = {boot, 0};
+    files["PSP_GAME/USRDIR/MODULE/libx.prx"] = {std::vector<std::uint8_t>(100, 0xAB), 0};
+    files["PSP_GAME/USRDIR/big.pkg"] = {{}, 3152795648ull}; // declared only; data not present
+    files["UMD_DATA.BIN"] = {std::vector<std::uint8_t>(48, 1), 0};
+    std::string err;
+    auto img = DiscImage::open(std::make_shared<MemSource>(build_iso(files)), &err);
+    CHECK(img != nullptr, ("open failed: " + err).c_str());
+    if (!img) return;
+    CHECK(img->volume_id() == "TESTVOL", "volume id");
+    auto e = img->find("disc0:/psp_game/sysdir/eboot.bin");
+    CHECK(e.has_value() && e->size == 5000 && !e->directory, "find is case-insensitive and understands the device prefix");
+    auto e2 = img->find("/PSP_GAME/USRDIR/MODULE/LIBX.PRX");
+    CHECK(e2.has_value() && e2->size == 100, "nested path");
+    CHECK(!img->find("disc0:/PSP_GAME/NOPE").has_value(), "missing file");
+    auto big = img->find("disc0:/PSP_GAME/USRDIR/big.pkg");
+    CHECK(big.has_value() && big->size == 3152795648ull, "size above 2 GiB survives parsing");
+    std::vector<std::uint8_t> buf(300);
+    CHECK(img->read_file(*e, 2040, buf.data(), 300) == 300, "read across a sector boundary");
+    bool same = true;
+    for (std::size_t i = 0; i < 300; ++i) same = same && buf[i] == boot[2040 + i];
+    CHECK(same, "read bytes match");
+    CHECK(img->read_file(*e, 4990, buf.data(), 300) == 10, "read is clamped to the file size");
+    CHECK(img->find("PSP_GAME")->directory, "directories are listed");
+}
+
+static void test_disc_rejects_bad_input() {
+    std::string err;
+    std::vector<std::uint8_t> cso(100 * kSectorSize, 0);
+    std::memcpy(cso.data(), "CISO", 4);
+    CHECK(DiscImage::open(std::make_shared<MemSource>(cso), &err) == nullptr && err.find("CSO") != std::string::npos, "CSO rejected with a reason");
+    CHECK(DiscImage::open(std::make_shared<MemSource>(std::vector<std::uint8_t>(40 * kSectorSize, 0)), &err) == nullptr, "non-ISO rejected");
+}
+
+static void test_raw_sectors_beyond_4gib() {
+    // Construct a small valid ISO header on top of the pattern source is not needed: read_sectors is
+    // independent of the file table. Use a MemSource-backed image to get a DiscImage, but call the
+    // 64-bit path through a PatternSource-backed one built from the same ISO prefix.
+    std::map<std::string, std::pair<std::vector<std::uint8_t>, std::uint64_t>> files;
+    files["A.BIN"] = {std::vector<std::uint8_t>(10, 1), 0};
+    std::string err;
+    auto small = DiscImage::open(std::make_shared<MemSource>(build_iso(files)), &err);
+    CHECK(small != nullptr, "small iso");
+    class Overlay final : public ByteSource {
+    public:
+        Overlay(std::vector<std::uint8_t> head) : head_(std::move(head)) {}
+        std::uint64_t size() const override { return 6ull << 30; }
+        std::size_t read(std::uint64_t off, void *dst, std::size_t len) const override {
+            if (off < head_.size()) {
+                len = static_cast<std::size_t>(std::min<std::uint64_t>(len, head_.size() - off));
+                std::memcpy(dst, &head_[off], len);
+                return len;
+            }
+            return pattern_.read(off, dst, len);
+        }
+
+    private:
+        std::vector<std::uint8_t> head_;
+        PatternSource pattern_;
+    };
+    auto big = DiscImage::open(std::make_shared<Overlay>(build_iso(files)), &err);
+    CHECK(big != nullptr, "overlay iso");
+    if (!big) return;
+    std::vector<std::uint8_t> out(2048 * 3);
+    const std::uint64_t first = (5ull << 30) / 2048 + 7; // about 5 GiB in
+    CHECK(big->read_sectors(first, 3, out.data()) == 3, "three sectors read at a 64-bit position");
+    auto sector_stamp = [&](std::size_t n) {
+        return static_cast<std::uint32_t>(out[n * 2048]) | (static_cast<std::uint32_t>(out[n * 2048 + 1]) << 8) |
+               (static_cast<std::uint32_t>(out[n * 2048 + 2]) << 16) | (static_cast<std::uint32_t>(out[n * 2048 + 3]) << 24);
+    };
+    CHECK(sector_stamp(0) == first && sector_stamp(1) == first + 1 && sector_stamp(2) == first + 2,
+        "each sector read carries the right full 64-bit-derived sector number");
+    const std::uint64_t last = (6ull << 30) / 2048 - 1;
+    CHECK(big->read_sectors(last, 3, out.data()) == 1, "read stops at the end of the image");
+}
+
+int main() {
+    test_priority_and_fifo();
+    test_delay_and_idle();
+    test_semaphore_block_signal_preempt();
+    test_semaphore_timeout_and_delete();
+    test_sleep_wakeup();
+    test_semaphore_fifo_needs();
+    test_disc_parse_and_read();
+    test_disc_rejects_bad_input();
+    test_raw_sectors_beyond_4gib();
+    if (g_failures != 0) {
+        std::fprintf(stderr, "%d check(s) failed\n", g_failures);
+        return 1;
+    }
+    std::puts("all type0 host tests passed");
+    return 0;
+}

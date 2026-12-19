@@ -17,6 +17,7 @@
 #include "psprecomp/interpreter.hpp"
 #include "psprecomp/nid_registry.hpp"
 #include "psprecomp/runtime.hpp"
+#include "scheduler.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -68,6 +69,13 @@ struct World {
     std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> fpls;   // uid -> (block size, block count)
     std::map<std::uint32_t, std::vector<std::uint32_t>> fpl_free;           // uid -> free block addresses
     std::map<std::uint32_t, std::string> fpl_names;
+    type0::Scheduler sched;
+    std::map<type0::Uid, std::uint32_t> stack_base;
+    struct GuestCtx { AllegrexContext ctx; bool init{}; bool pending_resume{}; };
+    std::map<type0::Uid, GuestCtx> gctx;
+    bool blocked{};
+    bool thread_ended{};
+    std::uint64_t instr_acc{};
     std::string last_import;
     struct VFile { std::string path; std::vector<std::uint8_t> data; std::uint64_t size{}; bool have_data{}; std::uint32_t lba{}; };
     std::map<std::string, VFile> disc;                 // lower-case path -> file
@@ -182,29 +190,50 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
         }
         invent("ThreadManForUser:0xD8199E4C: treated as a pool status query with an assumed struct layout (size, name[32], attr, blockSize, numBlocks, freeBlocks, waiters)");
     } else if (n == "sceKernelCreateThread") {
-        Thread t;
-        t.uid = g.next_uid++;
-        t.name = peek_string(r[4]);
-        t.entry = r[5];
-        t.priority = r[6];
-        t.stack_size = r[7] ? r[7] : 0x4000u;
-        t.stack_base = alloc(t.stack_size);
-        g.threads[t.uid] = t;
-        invent("sceKernelCreateThread: allocates a stack from a private heap and returns an increasing id");
-        ret(t.uid);
+        const std::uint32_t stack_size = r[7] ? r[7] : 0x4000u;
+        const type0::Uid id = g.sched.create_thread(peek_string(r[4]), r[5], static_cast<int>(r[6]), stack_size);
+        g.stack_base[id] = alloc(stack_size);
+        invent("sceKernelCreateThread: stack comes from a private heap; thread ids are scheduler ids (not PSP uid values)");
+        ret(id);
     } else if (n == "sceKernelStartThread") {
-        auto it = g.threads.find(r[4]);
-        if (it != g.threads.end()) {
-            it->second.arg_size = r[5];
-            it->second.arg_ptr = r[6];
-            g.ready.push_back(it->second.uid);
-        }
-        invent("sceKernelStartThread: runs the thread later, one at a time, to completion (no preemption)");
+        ret(static_cast<std::uint32_t>(g.sched.start_thread(r[4], r[5], r[6])));
     } else if (n == "sceKernelExitThread" || n == "sceKernelExitDeleteThread") {
-        ctx.pc = kExitAddress;
+        g.sched.exit_running(static_cast<std::int32_t>(r[4]));
+        g.thread_ended = true;
     } else if (n == "sceKernelGetThreadId") {
-        ret(g.current_thread);
-    } else if (starts_with(n, "sceKernelCreate") && n != "sceKernelCreateFpl") {
+        ret(g.sched.running().value_or(0));
+    } else if (n == "sceKernelDelayThread" || n == "sceKernelDelayThreadCB") {
+        const auto res = g.sched.delay(r[4]);
+        g.blocked = res.blocked;
+        invent("scheduler: delays use virtual time driven by an assumed 250 interpreted instructions per microsecond; the *CB variants do not run callbacks");
+    } else if (imp.library == "sceAudio" && imp.nid == 0x2D53F36Eu) {
+        // Unnamed import. The mixer thread calls it once per 512-sample mix buffer (the buffers are 0x800 bytes
+        // apart and the game's SAS grain is 0x200 samples), so it is treated as a blocking audio output that
+        // returns when the buffer has played: 512 samples at an ASSUMED 44100 Hz = 11610 microseconds.
+        const auto res = g.sched.delay(11610);
+        g.blocked = res.blocked;
+        invent("sceAudio:0x2D53F36E: treated as a blocking audio output that takes 512 samples / 44100 Hz = 11,610 us (inferred from buffer spacing and the SAS grain; NOT verified)");
+    } else if (n == "sceKernelSleepThread" || n == "sceKernelSleepThreadCB") {
+        const auto res = g.sched.sleep();
+        g.blocked = res.blocked;
+        ret(static_cast<std::uint32_t>(res.value));
+    } else if (n == "sceKernelWakeupThread") {
+        ret(static_cast<std::uint32_t>(g.sched.wakeup(r[4])));
+    } else if (n == "sceKernelCreateSema") {
+        ret(g.sched.create_sema(peek_string(r[4]), static_cast<std::int32_t>(r[6]), static_cast<std::int32_t>(r[7])));
+    } else if (n == "sceKernelDeleteSema") {
+        ret(static_cast<std::uint32_t>(g.sched.delete_sema(r[4])));
+    } else if (n == "sceKernelSignalSema") {
+        ret(static_cast<std::uint32_t>(g.sched.sema_signal(r[4], static_cast<std::int32_t>(r[5]))));
+    } else if (n == "sceKernelPollSema") {
+        ret(static_cast<std::uint32_t>(g.sched.sema_poll(r[4], static_cast<std::int32_t>(r[5]))));
+    } else if (n == "sceKernelWaitSema" || n == "sceKernelWaitSemaCB") {
+        std::optional<std::uint64_t> timeout;
+        if (r[6] != 0) timeout = g.rt->memory().load32(r[6]);
+        const auto res = g.sched.sema_wait(r[4], static_cast<std::int32_t>(r[5]), timeout);
+        g.blocked = res.blocked;
+        ret(static_cast<std::uint32_t>(res.value));
+    } else if (starts_with(n, "sceKernelCreate") && n != "sceKernelCreateFpl" && n != "sceKernelCreateSema") {
         ret(g.next_uid++);
         invent("sceKernelCreate* objects (semaphores, event flags, mutexes, ...): return a fresh nonzero id");
     } else if (n == "sceKernelAllocPartitionMemory") {
@@ -234,15 +263,12 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
         ret(0x01000000u);
         invent("sceKernelTotalFreeMemSize/MaxFreeMemSize: report 16 MiB free (made up)");
     } else if (n == "sceKernelGetSystemTimeLow" || n == "sceKernelLibcClock" || n == "sceKernelLibcTime") {
-        g.clock_us += 50;
-        ret(static_cast<std::uint32_t>(g.clock_us));
-        invent("time functions: a fake clock that advances 50 microseconds per query");
+        ret(static_cast<std::uint32_t>(1'000'000u + g.sched.now()));
+        invent("time functions: report scheduler virtual time plus one second");
     } else if (n == "sceKernelGetSystemTimeWide" || n == "sceRtcGetCurrentTick") {
-        g.clock_us += 50;
-        ret(static_cast<std::uint32_t>(g.clock_us));
-        ctx.set_gpr(3, static_cast<std::uint32_t>(g.clock_us >> 32));
-    } else if (n == "sceKernelDelayThread" || n == "sceKernelDelayThreadCB") {
-        g.clock_us += r[4];
+        const std::uint64_t t = 1'000'000ull + g.sched.now();
+        ret(static_cast<std::uint32_t>(t));
+        ctx.set_gpr(3, static_cast<std::uint32_t>(t >> 32));
     } else if (starts_with(n, "sceKernelWait") || starts_with(n, "sceKernelSleep") || starts_with(n, "sceKernelReceive") ||
                starts_with(n, "sceKernelLockMutex") || starts_with(n, "sceKernelLockLwMutex")) {
         // A real kernel would block; the fake one returns success and counts repeats per call site.
@@ -350,81 +376,153 @@ std::string describe_args(const AllegrexContext &ctx) {
     return s;
 }
 
-// Runs one guest context until it returns to kExitAddress, stops, or runs out of budget.
-// Returns instructions executed.
-std::uint64_t run_context(AllegrexContext &ctx, std::uint64_t instruction_limit, const std::string &label) {
-    std::uint64_t executed = 0;
-    g.thread_stuck = false;
-    while (executed < instruction_limit) {
-        const auto before = interpreter_stats().instructions;
-        InterpreterExit exit{};
-        const AllegrexContext snapshot = ctx;
+std::uint32_t g_gp = 0;
+
+void diagnose_fault(const AllegrexContext &snapshot, const std::string &label, const std::exception &e, const AllegrexContext &ctx) {
+    AllegrexContext replay = snapshot;
+    std::string where = "unknown";
+    for (std::uint64_t i = 0; i < 6'000'000u; ++i) {
+        const std::uint32_t pc = replay.pc;
         try {
-            exit = interpret_allegrex(*g.rt, ctx, 5'000'000u);
-        } catch (const std::exception &e) {
-            // Replay from the snapshot one instruction at a time to find the faulting instruction.
-            AllegrexContext replay = snapshot;
-            std::string where = "unknown";
-            for (std::uint64_t i = 0; i < 6'000'000u; ++i) {
-                const std::uint32_t pc = replay.pc;
-                try {
-                    (void)interpret_allegrex(*g.rt, replay, 1u);
-                } catch (const std::exception &) {
-                    const auto d = decode_allegrex(g.rt->memory().load32(pc));
-                    where = "pc=" + hex(pc) + " " + d.mnemonic + " rs=$" + std::to_string(d.rs) + "(" + hex(replay.gpr[d.rs]) +
-                        ") rt=$" + std::to_string(d.rt) + "(" + hex(replay.gpr[d.rt]) + ") imm=" + std::to_string(d.immediate);
-                    break;
-                }
-                if (replay.pc == kExitAddress || g.stubs.count(replay.pc) != 0) {
-                    where = "none found before import/exit; replay ended at pc=" + hex(replay.pc) + " after " + std::to_string(i) + " steps (snapshot pc=" + hex(snapshot.pc) + ")";
-                    break;
-                }
-            }
-            g.notes.push_back(label + ": guest fault: " + e.what() + "; faulting instruction: " + where +
-                "; ctx.pc=" + hex(ctx.pc) + " ra=" + hex(ctx.gpr[31]) + " sp=" + hex(ctx.gpr[29]) + "; last import call: " + g.last_import);
-            return executed;
+            (void)interpret_allegrex(*g.rt, replay, 1u);
+        } catch (const std::exception &) {
+            const auto d = decode_allegrex(g.rt->memory().load32(pc));
+            where = "pc=" + hex(pc) + " " + d.mnemonic + " rs=$" + std::to_string(d.rs) + "(" + hex(replay.gpr[d.rs]) + ") rt=$" +
+                std::to_string(d.rt) + "(" + hex(replay.gpr[d.rt]) + ") imm=" + std::to_string(d.immediate);
+            break;
         }
-        executed += interpreter_stats().instructions - before;
+        if (replay.pc == kExitAddress || g.stubs.count(replay.pc) != 0) {
+            where = "none found before the next import/exit (replay ended at pc=" + hex(replay.pc) + ")";
+            break;
+        }
+    }
+    g.notes.push_back(label + ": guest fault: " + e.what() + "; faulting instruction: " + where + "; ctx.pc=" + hex(ctx.pc) +
+        " ra=" + hex(ctx.gpr[31]) + " sp=" + hex(ctx.gpr[29]) + "; last import call: " + g.last_import);
+}
+
+std::string thread_label(type0::Uid id) {
+    const auto *t = g.sched.thread(id);
+    return "thread " + hex(id) + (t != nullptr && !t->name.empty() ? " \"" + t->name + "\"" : "");
+}
+
+// Handles one import call for the running thread. Returns false when the whole run must stop.
+bool handle_import(AllegrexContext &ctx, const std::string &label) {
+    const std::uint32_t stub_pc = ctx.pc;
+    auto stub = g.stubs.find(stub_pc);
+    if (stub == g.stubs.end()) {
+        g.notes.push_back(label + ": dispatch to unexpected registered address " + hex(stub_pc));
+        return false;
+    }
+    const ImportInfo &imp = stub->second;
+    const std::string display = imp.name.empty() ? imp.library + ":" + hex(imp.nid) : imp.name;
+    g.last_import = display + " ra=" + hex(ctx.gpr[31]);
+    ++g.call_seq;
+    ++g.counts[display];
+    if (g.seen.insert(display).second) g.first_seen_order.push_back(display);
+    if (g.trace_lines < 6000) {
+        g.trace << "#" << g.call_seq << " t=" << g.sched.now() << "us [" << label << "] " << display << " (" << imp.library << ") "
+                << describe_args(ctx) << " ra=" << hex(ctx.gpr[31]) << "\n";
+        ++g.trace_lines;
+    }
+    const std::string site = label + " " + display + "@" + hex(ctx.gpr[31]);
+    if (++g.site_counts[site] == kStuckThreshold * 5) {
+        g.stuck_reason = label + ": the same call " + display + " from ra=" + hex(ctx.gpr[31]) + " " + std::to_string(kStuckThreshold * 5) +
+            " times with no way forward (spinning?)";
+        g.notes.push_back(g.stuck_reason);
+        return false;
+    }
+    g.blocked = false;
+    g.thread_ended = false;
+    fake_kernel(imp, ctx, stub_pc);
+    return !g.halt;
+}
+
+constexpr std::uint64_t kInstructionsPerMicrosecond = 250; // ASSUMED CPU speed model for virtual time
+constexpr std::uint32_t kSlice = 20'000u;
+
+// Runs all guest threads under the scheduler until nothing can run, the limit is hit, or a halt condition.
+std::uint64_t run_all(std::uint64_t limit) {
+    std::uint64_t total = 0;
+    while (total < limit && !g.halt && !g.rt->stopped()) {
+        const auto cur = g.sched.dispatch();
+        if (!cur) {
+            if (g.sched.advance_to_next_timer()) continue;
+            bool any_waiting = false;
+            for (const auto &[id, gc] : g.gctx) {
+                const auto *t = g.sched.thread(id);
+                if (t != nullptr && t->state == type0::ThreadState::Waiting) any_waiting = true;
+            }
+            g.notes.push_back(any_waiting ? "deadlock: every remaining thread is blocked with no timer pending"
+                                          : "all threads have finished");
+            break;
+        }
+        const type0::Uid id = *cur;
+        const std::string label = thread_label(id);
+        auto &gc = g.gctx[id];
+        const auto *info = g.sched.thread(id);
+        if (!gc.init) {
+            gc.ctx = AllegrexContext{};
+            gc.ctx.pc = info->entry;
+            gc.ctx.set_gpr(29, g.stack_base[id] + info->stack_size - 0x40u);
+            gc.ctx.set_gpr(28, g_gp);
+            gc.ctx.set_gpr(26, alloc(0x100u));
+            gc.ctx.set_gpr(31, kExitAddress);
+            gc.ctx.set_gpr(4, info->arg_size);
+            gc.ctx.set_gpr(5, info->arg_ptr);
+            gc.init = true;
+            g.trace << "--- t=" << g.sched.now() << "us starting " << label << " entry=" << hex(info->entry) << " prio=" << info->priority
+                    << " stack=" << info->stack_size << "\n";
+            invent("$k0 (register 26): each thread gets a zeroed 256-byte scratch block (the game stores through $k0; real PSP semantics not verified)");
+        } else if (gc.pending_resume) {
+            gc.ctx.set_gpr(2, static_cast<std::uint32_t>(g.sched.take_resume_value(id)));
+            gc.pending_resume = false;
+        }
+        g.current_thread = id;
+        AllegrexContext &ctx = gc.ctx;
+        const AllegrexContext snapshot = ctx;
+        InterpreterExit exit{};
+        const auto before = interpreter_stats().instructions;
+        try {
+            exit = interpret_allegrex(*g.rt, ctx, kSlice);
+        } catch (const std::exception &e) {
+            diagnose_fault(snapshot, label, e, ctx);
+            break;
+        }
+        const std::uint64_t executed = interpreter_stats().instructions - before;
+        total += executed;
+        g.instr_acc += executed;
+        if (g.instr_acc >= kInstructionsPerMicrosecond) {
+            g.sched.advance(g.instr_acc / kInstructionsPerMicrosecond);
+            g.instr_acc %= kInstructionsPerMicrosecond;
+        }
         if (g.rt->stopped()) {
             g.notes.push_back(label + ": runtime stopped: " + g.rt->stop_reason() + " at pc=" + hex(ctx.pc));
-            return executed;
+            break;
         }
-        if (exit == InterpreterExit::Dispatch) {
-            if (ctx.pc == kExitAddress) return executed;
-            auto stub = g.stubs.find(ctx.pc);
-            if (stub == g.stubs.end()) {
-                g.notes.push_back(label + ": dispatch to unexpected registered address " + hex(ctx.pc));
-                return executed;
-            }
-            const ImportInfo &imp = stub->second;
-            const std::string display = imp.name.empty() ? imp.library + ":" + hex(imp.nid) : imp.name;
-            g.last_import = display + " ra=" + hex(ctx.gpr[31]);
-            ++g.call_seq;
-            ++g.counts[display];
-            if (g.seen.insert(display).second) g.first_seen_order.push_back(display);
-            if (g.trace_lines < 3000) {
-                g.trace << "#" << g.call_seq << " [" << label << "] " << display << " (" << imp.library << ") "
-                        << describe_args(ctx) << " ra=" << hex(ctx.gpr[31]) << "\n";
-                ++g.trace_lines;
-            }
-            const std::string site = display + "@" + hex(ctx.gpr[31]);
-            if (++g.site_counts[site] == kStuckThreshold) {
-                g.stuck_reason = label + ": repeated call " + display + " from ra=" + hex(ctx.gpr[31]) + " " +
-                    std::to_string(kStuckThreshold) + " times (polling loop?)";
-                g.notes.push_back(g.stuck_reason);
-                g.thread_stuck = true;
-                return executed;
-            }
-            fake_kernel(imp, ctx, stub->first);
-            if (g.halt) return executed;
+        if (exit == InterpreterExit::Budget) {
+            if (g.sched.preempt_requested()) g.sched.preempt();
             continue;
         }
-        if (exit == InterpreterExit::Budget) continue;
-        g.notes.push_back(label + ": interpreter exit " + std::to_string(static_cast<int>(exit)) + " at pc=" + hex(ctx.pc));
-        return executed;
+        if (exit != InterpreterExit::Dispatch) {
+            g.notes.push_back(label + ": interpreter exit " + std::to_string(static_cast<int>(exit)) + " at pc=" + hex(ctx.pc));
+            break;
+        }
+        if (ctx.pc == kExitAddress) {
+            g.sched.exit_running(static_cast<std::int32_t>(ctx.gpr[2]));
+            g.trace << "--- t=" << g.sched.now() << "us " << label << " returned from its entry function (v0=" << hex(ctx.gpr[2]) << ")\n";
+            continue;
+        }
+        if (!handle_import(ctx, label)) break;
+        g.sched.advance(1); // every kernel call costs one microsecond of virtual time (assumed)
+        if (g.thread_ended) {
+            g.trace << "--- t=" << g.sched.now() << "us " << label << " exited\n";
+        } else if (g.blocked) {
+            gc.pending_resume = true;
+        } else if (g.sched.preempt_requested()) {
+            g.sched.preempt();
+        }
     }
-    g.notes.push_back(label + ": instruction limit reached at pc=" + hex(ctx.pc));
-    return executed;
+    return total;
 }
 
 } // namespace
@@ -463,47 +561,19 @@ int main(int argc, char **argv) {
         g.trace << "module " << module->name << " v" << int(module->major_version) << "." << int(module->minor_version)
                 << " imports=" << imports.size() << " entry=" << hex(elf.runtime_entry(base)) << "\n";
 
-        // module_start
-        AllegrexContext ctx{};
-        ctx.pc = elf.runtime_entry(base);
-        const std::uint32_t stack_size = 0x10000u;
-        const std::uint32_t stack = alloc(stack_size);
-        ctx.set_gpr(29, stack + stack_size - 0x20u);
-        ctx.set_gpr(28, module->gp);
-        ctx.set_gpr(26, alloc(0x100u));
-        invent("$k0 (register 26): each thread gets a zeroed 256-byte scratch block (the game stores through $k0; real PSP semantics not verified)");
-        ctx.set_gpr(31, kExitAddress);
-        ctx.set_gpr(4, 0u);
-        ctx.set_gpr(5, 0u);
-        std::uint64_t total = run_context(ctx, limit, "module_start");
-        g.trace << "module_start returned v0=" << hex(ctx.gpr[2]) << " after ~" << total << " instructions\n";
+        // module_start runs as the first scheduler thread.
+        g_gp = module->gp;
+        const std::uint32_t ms_stack_size = 0x10000u;
+        const type0::Uid ms = g.sched.create_thread("module_start", elf.runtime_entry(base), 16, ms_stack_size);
+        g.stack_base[ms] = alloc(ms_stack_size);
+        (void)g.sched.start_thread(ms, 0, 0);
+        const std::uint64_t total = run_all(limit);
         const bool module_start_stopped = runtime.stopped();
-
-        // Threads started by the game, run one after another.
-        std::size_t guard = 0;
-        while (!g.ready.empty() && !runtime.stopped() && !g.halt && total < limit && ++guard < 64) {
-            const std::uint32_t uid = g.ready.front();
-            g.ready.pop_front();
-            const Thread t = g.threads[uid];
-            AllegrexContext tc{};
-            tc.pc = t.entry;
-            g.current_thread = uid;
-            tc.set_gpr(28, module->gp);
-            tc.set_gpr(26, alloc(0x100u));
-            tc.set_gpr(29, t.stack_base + t.stack_size - 0x40u);
-            tc.set_gpr(31, kExitAddress);
-            tc.set_gpr(4, t.arg_size);
-            tc.set_gpr(5, t.arg_ptr);
-            const std::string label = "thread " + hex(uid) + (t.name.empty() ? "" : " \"" + t.name + "\"");
-            g.trace << "--- starting " << label << " entry=" << hex(t.entry) << " prio=" << t.priority << " stack=" << t.stack_size << "\n";
-            total += run_context(tc, limit - total, label);
-            g.trace << "--- " << label << " ended at pc=" << hex(tc.pc) << "\n";
-        }
         g.current_thread = 0;
 
         // Report
         g.trace << "\n=== SUMMARY ===\n";
-        g.trace << "total interpreted instructions: ~" << total << " of limit " << limit << "\n";
+        g.trace << "total interpreted instructions: ~" << total << " of limit " << limit << "; virtual time " << g.sched.now() << " us\n";
         g.trace << "import calls: " << g.call_seq << " (" << g.counts.size() << " distinct of " << imports.size() << ")\n";
         g.trace << "module_start stopped runtime: " << (module_start_stopped ? "yes" : "no") << "\n";
         g.trace << "\n-- virtual disc I/O (in order) --\n";
