@@ -165,6 +165,14 @@ bool Scheduler::advance_to_next_timer() {
     return true;
 }
 
+std::optional<std::uint64_t> Scheduler::next_timer() const {
+    std::optional<std::uint64_t> next;
+    for (const auto &[id, t] : threads_) {
+        if (t.state == ThreadState::Waiting && t.wake_time && (!next || *t.wake_time < *next)) next = t.wake_time;
+    }
+    return next;
+}
+
 bool Scheduler::idle_deadlock() const {
     if (running_) return false;
     for (const auto &[id, t] : threads_) {

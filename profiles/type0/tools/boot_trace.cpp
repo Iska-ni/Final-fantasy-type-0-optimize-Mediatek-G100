@@ -97,7 +97,18 @@ struct World {
     std::map<std::uint32_t, std::uint64_t> ge_opcodes;            // opcode -> count over all captured lists
     std::map<std::uint32_t, std::uint32_t> ge_list_stall;         // list id -> list start address
     std::uint32_t next_ge_list{1};
-    std::uint64_t ge_total_words{}; // argument blocks copied at sceKernelStartThread
+    std::uint64_t ge_total_words{};
+    struct GeCb { std::uint32_t signal_func{}, signal_arg{}, finish_func{}, finish_arg{}; };
+    std::vector<GeCb> ge_callbacks;                                // index = id returned by sceGeSetCallback
+    struct GeListState { std::uint32_t start{}, next{}, cbid{}; bool done{}; };
+    std::map<std::uint32_t, GeListState> ge_lists;
+    struct SubIntr { std::uint32_t handler{}, arg{}; bool enabled{}; };
+    std::map<std::uint32_t, SubIntr> vblank_handlers;              // handler number -> handler (interrupt 0x1E)
+    std::uint64_t next_vblank_us{16667};
+    std::uint64_t transient_count{};
+    std::uint64_t max_virtual_us{20'000'000};
+    std::map<std::string, std::uint64_t> site_first_time;
+    std::vector<std::string> callback_log; // argument blocks copied at sceKernelStartThread
     std::vector<std::string> io_log;
     std::uint32_t next_uid{0x1000};
     std::uint32_t heap{kHeapStart};
@@ -177,19 +188,39 @@ void invent(const std::string &what) {
 
 bool starts_with(const std::string &s, const char *p) { return s.rfind(p, 0) == 0; }
 
+// Starts a short-lived thread at the highest priority that runs a guest callback/interrupt handler to completion.
+void run_transient(const std::string &name, std::uint32_t entry, std::uint32_t a0, std::uint32_t a1) {
+    const type0::Uid id = g.sched.create_thread(name, entry, 0, 0x4000u);
+    g.stack_base[id] = alloc(0x4000u);
+    (void)g.sched.start_thread(id, a0, a1);
+    ++g.transient_count;
+    if (g.callback_log.size() < 60) g.callback_log.push_back(name + " entry=" + hex(entry) + " a0=" + hex(a0) + " a1=" + hex(a1) + " t=" + std::to_string(g.sched.now()) + "us");
+}
+
 // Scans a GE command list in guest memory: words from `list` up to `end` (or the END command when end==0).
 // Command word layout used: top 8 bits = command number, low 24 bits = parameter.
 void ge_capture(std::uint32_t list, std::uint32_t stall, std::uint32_t id, bool update) {
+    auto &st = g.ge_lists[id];
+    if (!update) {
+        st.start = st.next = list;
+    }
     std::map<std::uint32_t, std::uint32_t> hist;
     std::uint32_t words = 0;
     auto &m = g.rt->memory();
     const std::uint32_t limit = 200000;
-    for (std::uint32_t a = list; words < limit && m.contains(a, 4); a += 4) {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> triggers; // (command, parameter) of FINISH(0x0F)/SIGNAL(0x0E)
+    for (std::uint32_t a = st.next; words < limit && m.contains(a, 4); a += 4) {
         if (stall != 0 && a >= stall) break;
-        const std::uint32_t op = m.load32(a) >> 24;
+        const std::uint32_t w = m.load32(a);
+        const std::uint32_t op = w >> 24;
         ++hist[op];
         ++words;
-        if (stall == 0 && op == 0x0C) break; // END (command number from memory of the GE command set; unverified)
+        st.next = a + 4;
+        if (op == 0x0F || op == 0x0E) triggers.push_back({op, w & 0xFFFFFFu});
+        if (op == 0x0C) { // END (command numbers from memory of the GE command set; unverified)
+            st.done = true;
+            break;
+        }
     }
     for (const auto &[op, n] : hist) g.ge_opcodes[op] += n;
     g.ge_total_words += words;
@@ -202,6 +233,14 @@ void ge_capture(std::uint32_t list, std::uint32_t stall, std::uint32_t id, bool 
         t += b;
     }
     g.ge_events.push_back({list, stall, id, words, update, t});
+    // Deliver GE callbacks: only for lists that were enqueued with a valid callback id.
+    if (st.cbid < g.ge_callbacks.size()) {
+        const auto &cb = g.ge_callbacks[st.cbid];
+        for (const auto &[op, param] : triggers) {
+            if (op == 0x0F && cb.finish_func != 0) run_transient("GE finish callback", cb.finish_func, param & 0xFFFFu, cb.finish_arg);
+            if (op == 0x0E && cb.signal_func != 0) run_transient("GE signal callback", cb.signal_func, param & 0xFFFFu, cb.signal_arg);
+        }
+    }
 }
 
 // The fake kernel. Returns true when the call was handled specially.
@@ -311,12 +350,40 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
         const auto res = g.sched.delay((now / period + 1) * period - now);
         g.blocked = res.blocked;
         invent("sceDisplay:0x984C27E7 and 0x46F186C3 treated as wait-for-vblank at an assumed 60 Hz (period 16,667 us); NOT verified");
+    } else if (n == "sceGeSetCallback") {
+        World::GeCb cb;
+        auto &m = g.rt->memory();
+        if (r[4] != 0 && m.contains(r[4], 16)) {
+            cb.signal_func = m.load32(r[4]);
+            cb.signal_arg = m.load32(r[4] + 4);
+            cb.finish_func = m.load32(r[4] + 8);
+            cb.finish_arg = m.load32(r[4] + 12);
+        }
+        g.ge_callbacks.push_back(cb);
+        ret(static_cast<std::uint32_t>(g.ge_callbacks.size() - 1));
+        invent("sceGeSetCallback: callback struct assumed to be {signal func, signal arg, finish func, finish arg}; the returned id is an index");
+    } else if (n == "sceGeUnsetCallback") {
+        if (r[4] < g.ge_callbacks.size()) g.ge_callbacks[r[4]] = World::GeCb{};
     } else if (n == "sceGeListEnQueue" || n == "sceGeListEnQueueHead") {
         const std::uint32_t id = g.next_ge_list++;
         g.ge_list_stall[id] = r[4];
+        g.ge_lists[id].cbid = r[6];
         ge_capture(r[4], r[5], id, false);
         ret(id);
-        invent("sceGe*: command lists are captured (counted) but never executed; syncs return at once; GE callbacks are never invoked");
+        invent("sceGe*: command lists are captured (counted) but never drawn; syncs return at once; FINISH and SIGNAL commands run the registered guest callbacks as short high-priority threads (argument roles assumed: command parameter, callback argument)");
+    } else if (n == "sceKernelRegisterSubIntrHandler") {
+        if (r[4] == 0x1E) g.vblank_handlers[r[5]] = World::SubIntr{r[6], r[7], false};
+        ret(0);
+        invent("interrupt 0x1E is treated as the vertical-blank interrupt: its registered handlers run once per 60 Hz refresh (handler args assumed: handler number, argument); NOT verified");
+    } else if (n == "sceKernelEnableSubIntr") {
+        if (r[4] == 0x1E) {
+            auto it = g.vblank_handlers.find(r[5]);
+            if (it != g.vblank_handlers.end()) it->second.enabled = true;
+        }
+        ret(0);
+    } else if (n == "sceKernelReleaseSubIntrHandler") {
+        if (r[4] == 0x1E) g.vblank_handlers.erase(r[5]);
+        ret(0);
     } else if (n == "sceGeListUpdateStallAddr") {
         auto it = g.ge_list_stall.find(r[4]);
         if (it != g.ge_list_stall.end()) ge_capture(it->second, r[5], r[4], true);
@@ -638,7 +705,12 @@ bool handle_import(AllegrexContext &ctx, const std::string &label) {
         ++g.trace_lines;
     }
     const std::string site = label + " " + display + "@" + hex(ctx.gpr[31]);
+    if (g.site_counts[site] == 0) g.site_first_time[site] = g.sched.now();
     if (++g.site_counts[site] == kStuckThreshold * 5) {
+        if (g.sched.now() - g.site_first_time[site] > 2'000'000u) { // the loop is making virtual time pass: a normal periodic loop
+            g.site_counts[site] = 0;
+            return !g.halt;
+        }
         g.stuck_reason = label + ": the same call " + display + " from ra=" + hex(ctx.gpr[31]) + " " + std::to_string(kStuckThreshold * 5) +
             " times with no way forward (spinning?)";
         g.notes.push_back(g.stuck_reason);
@@ -657,8 +729,28 @@ constexpr std::uint32_t kSlice = 20'000u;
 std::uint64_t run_all(std::uint64_t limit) {
     std::uint64_t total = 0;
     while (total < limit && !g.halt && !g.rt->stopped()) {
+        if (g.sched.now() >= g.max_virtual_us) {
+            g.notes.push_back("virtual time limit reached (" + std::to_string(g.max_virtual_us / 1000000) + " s)");
+            break;
+        }
+        // Vertical-blank interrupts: run every enabled handler once per refresh (catching up at most 4 missed ones).
+        for (int guard = 0; guard < 4 && g.sched.now() >= g.next_vblank_us; ++guard) {
+            for (const auto &[no, h] : g.vblank_handlers) {
+                if (h.enabled && h.handler != 0) run_transient("vblank handler", h.handler, no, h.arg);
+            }
+            g.next_vblank_us += 16667;
+        }
+        if (g.sched.now() >= g.next_vblank_us) g.next_vblank_us = g.sched.now() + 16667 - (g.sched.now() % 16667);
         const auto cur = g.sched.dispatch();
         if (!cur) {
+            {
+                const auto timer = g.sched.next_timer();
+                const std::uint64_t target = timer ? std::min(*timer, g.next_vblank_us) : g.next_vblank_us;
+                if (timer || !g.vblank_handlers.empty()) {
+                    g.sched.advance(target > g.sched.now() ? target - g.sched.now() : 0);
+                    continue;
+                }
+            }
             if (g.sched.advance_to_next_timer()) continue;
             bool any_waiting = false;
             for (const auto &[id, gc] : g.gctx) {
@@ -756,7 +848,7 @@ std::uint64_t run_all(std::uint64_t limit) {
 int main(int argc, char **argv) {
     try {
         if (argc < 3) {
-            std::fprintf(stderr, "usage: boot_trace <ELF/PRX> <trace.txt> [max_million_instructions] [yellow.fsd] [--iso image.iso]\n");
+            std::fprintf(stderr, "usage: boot_trace <ELF/PRX> <trace.txt> [max_million_instructions] [yellow.fsd] [--iso image.iso] [--seconds N]\n");
             return 2;
         }
         for (int i = 1; i + 1 < argc; ++i) {
@@ -766,6 +858,14 @@ int main(int argc, char **argv) {
                 if (!src->ok()) throw std::runtime_error(std::string("cannot open ISO: ") + argv[i + 1]);
                 g_iso = type0::DiscImage::open(src, &err);
                 if (!g_iso) throw std::runtime_error("ISO not usable: " + err);
+                for (int j = i; j + 2 < argc; ++j) argv[j] = argv[j + 2];
+                argc -= 2;
+                break;
+            }
+        }
+        for (int i = 1; i + 1 < argc; ++i) {
+            if (std::string(argv[i]) == "--seconds") {
+                g.max_virtual_us = std::strtoull(argv[i + 1], nullptr, 10) * 1'000'000ull;
                 for (int j = i; j + 2 < argc; ++j) argv[j] = argv[j + 2];
                 argc -= 2;
                 break;
@@ -825,6 +925,18 @@ int main(int argc, char **argv) {
         g.trace << "\n";
         g.trace << "\n-- virtual disc I/O (in order) --\n";
         for (const auto &l : g.io_log) g.trace << l << "\n";
+        g.trace << "\n-- final thread states --\n";
+        for (const auto &[id, gc] : g.gctx) {
+            const auto *t = g.sched.thread(id);
+            if (t == nullptr || t->name == "vblank handler" || t->name.rfind("GE ", 0) == 0) continue;
+            const char *st[] = {"dormant", "ready", "running", "waiting", "dead"};
+            const char *wr[] = {"-", "delay", "sleep", "semaphore", "mutex", "event flag"};
+            g.trace << thread_label(id) << " state=" << st[static_cast<int>(t->state)];
+            if (t->state == type0::ThreadState::Waiting) g.trace << " waiting on " << wr[static_cast<int>(t->wait)] << " " << hex(t->wait_object);
+            g.trace << " pc=" << hex(gc.ctx.pc) << " ra=" << hex(gc.ctx.gpr[31]) << "\n";
+        }
+        g.trace << "transient interrupt/callback threads run: " << g.transient_count << "\n";
+        for (const auto &c : g.callback_log) g.trace << "  " << c << "\n";
         g.trace << "\n-- notes / stop reasons --\n";
         for (const auto &n : g.notes) g.trace << n << "\n";
         if (g.notes.empty()) g.trace << "(none)\n";

@@ -74,6 +74,7 @@ public:
     void advance(std::uint64_t microseconds);  // moves time forward and fires due timers
     bool advance_to_next_timer();              // idle helper: jumps to the earliest timer; false if none
     bool idle_deadlock() const;                // nothing running, ready or timed
+    std::optional<std::uint64_t> next_timer() const; // earliest pending wake-up time
 
     // --- delay / sleep ---
     CallResult delay(std::uint64_t microseconds);

@@ -49,7 +49,9 @@ static void test_delay_and_idle() {
     CHECK(r.blocked, "delay blocks");
     CHECK(!s.dispatch().has_value(), "nothing ready while delayed");
     CHECK(!s.idle_deadlock(), "a timer is pending, so not deadlocked");
+    CHECK(s.next_timer() == 1000, "next_timer reports the pending wake-up");
     CHECK(s.advance_to_next_timer() && s.now() == 1000, "idle jumps to the timer");
+    CHECK(!s.next_timer().has_value(), "no timers left");
     CHECK(s.dispatch() == t && s.take_resume_value(t) == kOk, "thread resumes with success");
 }
 

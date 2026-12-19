@@ -44,6 +44,19 @@ Unnamed NIDs hit so far (18): `ThreadManForUser:0xD8199E4C`, `0x19CFF145`, `0x17
 
 The tool now also logs the first 60 calls of every import, captures GE command lists (counts of command numbers per list; lists are never executed), and answers controller reads with a neutral state.
 
+## Run 7: second real-ISO run (232 virtual seconds) and interrupt delivery
+The run reached 104,678 import calls, 232 virtual seconds and 26.9 million instructions. The game spent almost all that time in a 60 Hz loop (13,880 refresh waits) while submitting only 4 GE lists, so it was waiting for something the fake kernel never delivered. (The 20,000-call "stuck" note was a false alarm: the audio mixer legitimately loops every 11.6 ms; 20,000 iterations is exactly 232 seconds. The detector now ignores loops that make virtual time pass.)
+
+Measured facts from the calls:
+- `sceDisplaySetMode(0, 480, 272, ...)`: the screen mode is **480 x 272**.
+- The game initialises its graphics library twice (at 1.5 ms and again at about 0.98 s after a shutdown: `sceGeDrawSync`, `sceKernelDeleteEventFlag`, `sceGeUnsetCallback`), each time creating an event flag "SceGuSignal" and registering GE callbacks.
+- First GE list (212 commands, each command number once) looks like state initialisation. The frame list (129 words) contains, by command number, 12 + 12 + 16 + 12 words of commands 0x3B, 0x3D, 0x3F and 0x41, which match the sizes of world, view, projection and texture-generation matrix uploads (3x4, 3x4, 4x4, 3x4) if those command numbers are what I remember; plus 0x9C, 0x9D and 0xD2 (probably frame-buffer address, width and pixel format) and 0xD6, 0xD7. A 5-word list holds an END and a FINISH command. Command numbers are from memory of the GE command set and unverified, but the matrix-size match is strong evidence.
+- The game registers a **vblank interrupt handler** (`sceKernelRegisterSubIntrHandler(0x1E, 0, 0x0889B2B0, 0)`, later replaced by 0x08808EC4) and GE callbacks (finish handler at 0x08B9FE4C, argument 0x08BFA930). The fake kernel did not call any of them.
+
+The tool now delivers them: every 16,667 us each enabled vblank handler runs as a short top-priority thread, and a FINISH (or SIGNAL) command in a captured list runs the registered finish (or signal) callback. Argument roles are assumptions. On the stand-in ISO the vblank handler (real game code) ran and itself called `sceGeDrawSync`, `sceKernelDcacheWritebackAll` and `sceKernelCpuSuspendIntr`.
+
+The report now also prints every thread's final state (what it waits on), the callbacks that ran, and honours `--seconds N` (virtual time limit, default 20).
+
 ## What this means for the runtime
 - It needs a real **thread scheduler** with priorities, semaphores, lightweight mutexes, event flags, sleep/wake (`sceKernelSleepThreadCB`), delay, and callbacks (power, exit, memory stick, UMD).
 - It needs **file I/O to the user's ISO**: `disc0:` paths with `sceIoGetstat` returning the file's **real start sector**, plus the **raw `umd1:` device** with sector-unit seeks and reads (the package is read this way), offsets above 2 GiB, all served from the picked file.
