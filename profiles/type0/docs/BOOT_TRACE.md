@@ -24,6 +24,11 @@ With the tested scheduler in `host/kernel` driving the threads (see `HOST_KERNEL
 ## Run 4: real-ISO mode, mutexes, event flags
 The tool now also treats the unnamed lightweight-mutex calls (create `ThreadManForUser:0x19CFF145`, lock `Kernel_Library:0x1FC64E09`, unlock `Kernel_Library:0x15B6446B`) as mutex operations (identification unverified, based on argument patterns and the lock/unlock pairing) and runs event flags through the scheduler. Against a synthetic ISO it reaches the same raw read and then starts a thread "CDevSd StreamHandler". Running it against the real ISO on a phone is the way to see how far the real data takes the boot.
 
+## Run 5: correction and the thread-argument bug
+An earlier note said the game crashed in thread "CDevSd StreamHandler" because the stand-in package data was garbage. **That was wrong.** The first real-ISO run on a phone produced exactly the same numbers and the same fault address as the stand-in run, so the fault did not depend on the data. The real cause was a bug in the trace driver: `sceKernelStartThread(thread, 4, argp)` was passed a pointer into the starting thread's stack, which had changed by the time the new thread ran. The PSP kernel copies the argument block when the thread is started; the driver now does the same (the new thread receives a copy on its own stack).
+
+With that fixed, the three "CDevSd" threads (StreamHandler, VSYNCHandler, MSECHandler) run, `ThreadManForUser:0x6D212BAC` (arguments: id, 1, no timeout, paired with `sceKernelSignalSema`) is handled as a semaphore wait (identification unverified), and "SQEX FILE READING THREAD" streams from the raw `umd1:` device: it waits for the drive (`sceUmdUser:0x56202973`), seeks, and reads 132 sectors (0x84) at a time. Against the 4 MiB stand-in file it runs past the end of the data and loops, which says nothing about the real image.
+
 ## What this means for the runtime
 - It needs a real **thread scheduler** with priorities, semaphores, lightweight mutexes, event flags, sleep/wake (`sceKernelSleepThreadCB`), delay, and callbacks (power, exit, memory stick, UMD).
 - It needs **file I/O to the user's ISO**: `disc0:` paths with `sceIoGetstat` returning the file's **real start sector**, plus the **raw `umd1:` device** with sector-unit seeks and reads (the package is read this way), offsets above 2 GiB, all served from the picked file.

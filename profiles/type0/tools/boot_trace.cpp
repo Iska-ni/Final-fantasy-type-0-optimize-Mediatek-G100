@@ -18,6 +18,7 @@
 #include "psprecomp/nid_registry.hpp"
 #include "psprecomp/runtime.hpp"
 #include "disc_image.hpp"
+#include "kernel_errors.hpp"
 #include "scheduler.hpp"
 
 #include <algorithm>
@@ -89,6 +90,7 @@ struct World {
     std::map<std::uint32_t, IsoFd> iso_fds;
     std::map<std::uint32_t, std::uint32_t> lwmutex_by_workarea;
     std::map<type0::Uid, std::uint32_t> pending_event_out;
+    std::map<type0::Uid, std::vector<std::uint8_t>> start_args; // argument blocks copied at sceKernelStartThread
     std::vector<std::string> io_log;
     std::uint32_t next_uid{0x1000};
     std::uint32_t heap{kHeapStart};
@@ -250,7 +252,13 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
         invent("sceKernelCreateThread: stack comes from a private heap; thread ids are scheduler ids (not PSP uid values)");
         ret(id);
     } else if (n == "sceKernelStartThread") {
-        ret(static_cast<std::uint32_t>(g.sched.start_thread(r[4], r[5], r[6])));
+        // The kernel copies the argument block at start time (the game passes a pointer into its own stack).
+        std::vector<std::uint8_t> block;
+        for (std::uint32_t i = 0; i < r[5] && i < 0x1000u && g.rt->memory().contains(r[6] + i, 1); ++i) block.push_back(g.rt->memory().load8(r[6] + i));
+        const std::int32_t res = g.sched.start_thread(r[4], r[5], r[6]);
+        if (res == type0::kOk) g.start_args[r[4]] = block;
+        invent("sceKernelStartThread: the argument block is copied onto the new thread's stack at start time (as the PSP kernel does)");
+        ret(static_cast<std::uint32_t>(res));
     } else if (n == "sceKernelExitThread" || n == "sceKernelExitDeleteThread") {
         g.sched.exit_running(static_cast<std::int32_t>(r[4]));
         g.thread_ended = true;
@@ -281,7 +289,8 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
         ret(static_cast<std::uint32_t>(g.sched.sema_signal(r[4], static_cast<std::int32_t>(r[5]))));
     } else if (n == "sceKernelPollSema") {
         ret(static_cast<std::uint32_t>(g.sched.sema_poll(r[4], static_cast<std::int32_t>(r[5]))));
-    } else if (n == "sceKernelWaitSema" || n == "sceKernelWaitSemaCB") {
+    } else if (n == "sceKernelWaitSema" || n == "sceKernelWaitSemaCB" || (imp.library == "ThreadManForUser" && imp.nid == 0x6D212BACu)) {
+        if (imp.nid == 0x6D212BACu) invent("ThreadManForUser:0x6D212BAC treated as a semaphore wait (id, count, timeout pointer): the arguments match and the game pairs it with sceKernelSignalSema; identification NOT verified");
         std::optional<std::uint64_t> timeout;
         if (r[6] != 0) timeout = g.rt->memory().load32(r[6]);
         const auto res = g.sched.sema_wait(r[4], static_cast<std::int32_t>(r[5]), timeout);
@@ -604,12 +613,20 @@ std::uint64_t run_all(std::uint64_t limit) {
         if (!gc.init) {
             gc.ctx = AllegrexContext{};
             gc.ctx.pc = info->entry;
-            gc.ctx.set_gpr(29, g.stack_base[id] + info->stack_size - 0x40u);
+            std::uint32_t top = g.stack_base[id] + info->stack_size - 0x40u;
+            std::uint32_t arg_addr = 0;
+            if (auto sa = g.start_args.find(id); sa != g.start_args.end() && !sa->second.empty()) {
+                top -= (static_cast<std::uint32_t>(sa->second.size()) + 15u) & ~15u;
+                arg_addr = top;
+                for (std::size_t i = 0; i < sa->second.size(); ++i) g.rt->memory().store8(top + static_cast<std::uint32_t>(i), sa->second[i]);
+                top -= 0x40u;
+            }
+            gc.ctx.set_gpr(29, top);
             gc.ctx.set_gpr(28, g_gp);
             gc.ctx.set_gpr(26, alloc(0x100u));
             gc.ctx.set_gpr(31, kExitAddress);
             gc.ctx.set_gpr(4, info->arg_size);
-            gc.ctx.set_gpr(5, info->arg_ptr);
+            gc.ctx.set_gpr(5, arg_addr != 0 ? arg_addr : info->arg_ptr);
             gc.init = true;
             g.trace << "--- t=" << g.sched.now() << "us starting " << label << " entry=" << hex(info->entry) << " prio=" << info->priority
                     << " stack=" << info->stack_size << "\n";
