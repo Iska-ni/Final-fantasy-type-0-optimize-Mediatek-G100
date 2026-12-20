@@ -106,9 +106,13 @@ struct World {
     std::map<std::uint32_t, SubIntr> vblank_handlers;              // handler number -> handler (interrupt 0x1E)
     std::uint64_t next_vblank_us{16667};
     std::uint64_t transient_count{};
+    std::uint64_t transient_stacks_allocated{};
     std::uint64_t max_virtual_us{20'000'000};
     std::map<std::string, std::uint64_t> site_first_time;
-    std::vector<std::string> callback_log; // argument blocks copied at sceKernelStartThread
+    std::vector<std::string> callback_log;
+    std::vector<type0::Uid> transient_ids;                          // handler threads whose stacks can be reused
+    struct GeDump { std::uint32_t id{}, words{}; std::vector<std::uint32_t> data; };
+    std::vector<GeDump> ge_dumps; // argument blocks copied at sceKernelStartThread
     std::vector<std::string> io_log;
     std::uint32_t next_uid{0x1000};
     std::uint32_t heap{kHeapStart};
@@ -191,9 +195,24 @@ bool starts_with(const std::string &s, const char *p) { return s.rfind(p, 0) == 
 // Starts a short-lived thread at the highest priority that runs a guest callback/interrupt handler to completion.
 void run_transient(const std::string &name, std::uint32_t entry, std::uint32_t a0, std::uint32_t a1) {
     const type0::Uid id = g.sched.create_thread(name, entry, 0, 0x4000u);
-    g.stack_base[id] = alloc(0x4000u);
+    std::uint32_t stack = 0;
+    for (const type0::Uid old : g.transient_ids) { // reuse the stack of a finished handler thread
+        const auto *t = g.sched.thread(old);
+        if (t != nullptr && t->state == type0::ThreadState::Dead && g.stack_base[old] != 0) {
+            stack = g.stack_base[old];
+            g.stack_base[old] = 0;
+            break;
+        }
+    }
+    if (stack == 0) ++g.transient_stacks_allocated;
+    g.stack_base[id] = stack != 0 ? stack : alloc(0x4000u);
+    if (g.stack_base[id] == 0) throw std::runtime_error("out of memory for a handler thread stack");
+    g.transient_ids.push_back(id);
     (void)g.sched.start_thread(id, a0, a1);
     ++g.transient_count;
+    if (g.transient_ids.size() > 64) {
+        g.transient_ids.erase(std::remove_if(g.transient_ids.begin(), g.transient_ids.end(), [](type0::Uid u) { return g.stack_base[u] == 0; }), g.transient_ids.end());
+    }
     if (g.callback_log.size() < 60) g.callback_log.push_back(name + " entry=" + hex(entry) + " a0=" + hex(a0) + " a1=" + hex(a1) + " t=" + std::to_string(g.sched.now()) + "us");
 }
 
@@ -233,6 +252,14 @@ void ge_capture(std::uint32_t list, std::uint32_t stall, std::uint32_t id, bool 
         t += b;
     }
     g.ge_events.push_back({list, stall, id, words, update, t});
+    if (words >= 90 && g.ge_dumps.size() < 3) {
+        World::GeDump d;
+        d.id = id;
+        d.words = words;
+        std::uint32_t a = st.next - words * 4;
+        for (std::uint32_t i = 0; i < words && i < 220; ++i) d.data.push_back(m.load32(a + i * 4));
+        g.ge_dumps.push_back(d);
+    }
     // Deliver GE callbacks: only for lists that were enqueued with a valid callback id.
     if (st.cbid < g.ge_callbacks.size()) {
         const auto &cb = g.ge_callbacks[st.cbid];
@@ -920,6 +947,16 @@ int main(int argc, char **argv) {
             const auto &e = g.ge_events[i];
             g.trace << (e.update ? "update" : "enqueue") << " id=" << e.id << " list=" << hex(e.list) << " stall=" << hex(e.stall) << " words=" << e.words << " top commands (cmd:count) " << e.top << "\n";
         }
+        for (const auto &d : g.ge_dumps) {
+            g.trace << "full list dump id=" << d.id << " (" << d.words << " words; each word = command(2 hex) parameter(6 hex)):\n";
+            for (std::size_t i = 0; i < d.data.size(); ++i) {
+                char b[16];
+                std::snprintf(b, sizeof b, "%02X:%06X ", d.data[i] >> 24, d.data[i] & 0xFFFFFFu);
+                g.trace << b;
+                if ((i + 1) % 8 == 0) g.trace << "\n";
+            }
+            g.trace << "\n";
+        }
         g.trace << "opcode totals (cmd:count): ";
         for (const auto &[op, n] : g.ge_opcodes) g.trace << std::hex << op << std::dec << ":" << n << " ";
         g.trace << "\n";
@@ -935,7 +972,7 @@ int main(int argc, char **argv) {
             if (t->state == type0::ThreadState::Waiting) g.trace << " waiting on " << wr[static_cast<int>(t->wait)] << " " << hex(t->wait_object);
             g.trace << " pc=" << hex(gc.ctx.pc) << " ra=" << hex(gc.ctx.gpr[31]) << "\n";
         }
-        g.trace << "transient interrupt/callback threads run: " << g.transient_count << "\n";
+        g.trace << "transient interrupt/callback threads run: " << g.transient_count << " (stacks allocated: " << g.transient_stacks_allocated << ")\n";
         for (const auto &c : g.callback_log) g.trace << "  " << c << "\n";
         g.trace << "\n-- notes / stop reasons --\n";
         for (const auto &n : g.notes) g.trace << n << "\n";

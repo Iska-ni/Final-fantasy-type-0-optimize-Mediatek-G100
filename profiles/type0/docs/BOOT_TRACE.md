@@ -57,6 +57,11 @@ The tool now delivers them: every 16,667 us each enabled vblank handler runs as 
 
 The report now also prints every thread's final state (what it waits on), the callbacks that ran, and honours `--seconds N` (virtual time limit, default 20).
 
+## Run 8: the game starts drawing (virtual time 0.45 s)
+With vblank and GE-callback delivery the third real-ISO run stopped after 450 ms of virtual time, 10,932 import calls and 17.8 million instructions. The stop was a bug in the trace tool (every short-lived handler thread leaked a 16 KB stack until the 24 MB user memory was exhausted; stacks are now reused, checked: 14 handler runs used 2 stacks).
+
+What it showed before stopping: **the game submitted a graphics list on every refresh** (27 frames in 0.45 s, one FINISH each, so 60 per second). Every frame list was the same size: an empty enqueue, an update to 106 words, then 2 more words (END and FINISH). Per frame the command counts include 2 PRIM commands (0x04), 1 JUMP-like command (0x08) and several vertex/base-address commands; the lists were identical from frame to frame, so the screen content was static (a loading or logo screen, not yet identified). Command numbers are from memory of the GE command set. The tool now dumps up to three full lists (command and parameter per word) so the content can be decoded.
+
 ## What this means for the runtime
 - It needs a real **thread scheduler** with priorities, semaphores, lightweight mutexes, event flags, sleep/wake (`sceKernelSleepThreadCB`), delay, and callbacks (power, exit, memory stick, UMD).
 - It needs **file I/O to the user's ISO**: `disc0:` paths with `sceIoGetstat` returning the file's **real start sector**, plus the **raw `umd1:` device** with sector-unit seeks and reads (the package is read this way), offsets above 2 GiB, all served from the picked file.
