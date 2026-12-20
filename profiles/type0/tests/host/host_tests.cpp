@@ -444,6 +444,7 @@ static void test_ge_analyzer() {
               d0.first_vertices.find("pos16(480,272,0)") != std::string::npos,
         "vertices are decoded from guest memory");
     const GeDraw &d1 = an3.samples()[0].draws[1];
+    CHECK(an3.state_combos().size() >= 1 && an3.state_combos()[0].draws >= 1, "state combinations are recorded");
     CHECK(d1.prim_type == 3 && !d1.clear && d1.tex_addr == 0x08BC6680u && d1.tex_width == 0x80 && d1.tex_size == 0x507 && d1.tex_format == 4,
         "second draw: texture state is captured from the registers");
 }

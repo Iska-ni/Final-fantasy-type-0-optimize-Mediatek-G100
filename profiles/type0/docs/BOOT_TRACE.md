@@ -67,6 +67,13 @@ The 30-second run completed cleanly: 523,027 import calls, 91 distinct imports, 
 
 The first frames (decoded by the new analyzer, identical on the real and the stand-in ISO because they happen before any data is read): each frame has two draws, (1) a clear: a sprite from (0,0) to (480,272) in transparent black, and (2) a textured sprite pair using a 4-bit indexed texture, 128 x 32, drawn as a 98 x 22 pixel image at (377,248) in the bottom-right corner with vertex alpha rising 12, 25, 38 on successive frames: a fade-in of a small graphic. The real run's per-second table and sample frames at frames 30, 100, 300, 500 and 800 will show how the content changes.
 
+## Run 10: what the game draws while it waits (real ISO, 30 virtual seconds)
+From second 2 on every second is identical: 30 frames, 8,400 draws (280 per frame: 268 sprites and 12 triangles), 25,440 vertices, 6 distinct textures. Sample frames 100, 300, 500 and 800 differ in only one draw (a moving translucent sprite), so this is a **static screen with a small animation**, waiting for input. The content: a clear, a few gradient bars (textured triangles, 128 x 128 palette texture, alpha 0 to 255), an animated translucent sprite (256 x 256 4-bit palette texture, colour 100,220,240 at alpha 64) and about 260 text glyphs (12 x 12 pixel sprites from a 512 x 512 4-bit palette texture, arranged along a line at y = 87 to 99 starting at x = 70).
+
+Everything seen is 2D: "through" mode vertices (type 0x80011E: 16-bit texture coordinates, 8888 colours, 16-bit positions; 0x80011C and 0x800114 for untextured quads), sprites and triangles, 4-bit and 8-bit palette textures (palette formats 8888 and 4444/5551 style), alpha blending. No 3D transform, lighting or depth use yet. Textures live in main RAM (0x09C3A220, 0x09D260B0, 0x09D360F0, 0x08BC6680). Frame buffer 480 x 272 at pixel format 3 (32 bit), plus a 16-bit format 1 buffer during set-up.
+
+The tool now accepts scripted button presses (`--press start@5`, `--press cross@10:300` = name@seconds[:milliseconds]; button bit values are from memory) so that the game can be taken past this screen, and prints the distinct combinations of draw-state registers.
+
 ## What this means for the runtime
 - It needs a real **thread scheduler** with priorities, semaphores, lightweight mutexes, event flags, sleep/wake (`sceKernelSleepThreadCB`), delay, and callbacks (power, exit, memory stick, UMD).
 - It needs **file I/O to the user's ISO**: `disc0:` paths with `sceIoGetstat` returning the file's **real start sector**, plus the **raw `umd1:` device** with sector-unit seeks and reads (the package is read this way), offsets above 2 GiB, all served from the picked file.

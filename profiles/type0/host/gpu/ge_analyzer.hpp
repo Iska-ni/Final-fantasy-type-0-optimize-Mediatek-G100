@@ -53,6 +53,13 @@ struct GeSampleFrame {
     std::vector<GeDraw> draws;
 };
 
+// A distinct combination of non-zero state registers seen at draw time (ranges 0x14-0x2F, 0x50-0x5F, 0xC0-0xE9).
+struct GeStateCombo {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> regs; // (command, parameter)
+    std::uint64_t draws{};
+    std::string example; // first draw that used it
+};
+
 class GeAnalyzer {
 public:
     using Read32 = std::function<std::optional<std::uint32_t>(std::uint32_t)>;
@@ -77,6 +84,7 @@ public:
     const std::map<std::uint32_t, std::uint64_t> &command_counts() const { return command_counts_; }
     const std::map<std::uint32_t, GeSecondStats> &per_second() const { return per_second_; }
     const std::vector<GeSampleFrame> &samples() const { return samples_; }
+    const std::vector<GeStateCombo> &state_combos() const { return combos_; }
     std::uint32_t reg(std::uint32_t cmd) const { return reg_[cmd & 0xFF]; }
 
     static std::uint32_t vertex_size(std::uint32_t vtype);
@@ -92,6 +100,8 @@ private:
     std::map<std::uint32_t, GeSecondStats> per_second_;
     std::set<std::uint32_t> sample_wanted_{3, 100, 400, 800};
     std::vector<GeSampleFrame> samples_;
+    std::vector<GeStateCombo> combos_;
+    std::map<std::uint64_t, std::size_t> combo_index_;
 };
 
 } // namespace type0

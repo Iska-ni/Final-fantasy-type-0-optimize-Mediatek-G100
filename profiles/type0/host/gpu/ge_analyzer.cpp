@@ -108,6 +108,33 @@ void GeAnalyzer::draw(std::uint32_t param, std::uint64_t now_us, const ReadBytes
             }
         }
     }
+    {
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> regs;
+        std::uint64_t hash = 1469598103934665603ull;
+        auto take = [&](std::uint32_t lo, std::uint32_t hi) {
+            for (std::uint32_t cmd = lo; cmd <= hi; ++cmd) {
+                if (reg_[cmd] == 0) continue;
+                regs.push_back({cmd, reg_[cmd]});
+                hash = (hash ^ (static_cast<std::uint64_t>(cmd) << 32 | reg_[cmd])) * 1099511628211ull;
+            }
+        };
+        take(0x14, 0x2F);
+        take(0x50, 0x5F);
+        take(0xC0, 0xE9);
+        auto it = combo_index_.find(hash);
+        if (it == combo_index_.end() && combos_.size() < 48) {
+            combo_index_[hash] = combos_.size();
+            GeStateCombo sc;
+            sc.regs = regs;
+            char b[120];
+            std::snprintf(b, sizeof b, "%s x%u vtype=0x%06X", d.prim_type == 6 ? "sprites" : d.prim_type >= 3 ? "triangles" : "lines/points", d.count, d.vtype);
+            sc.example = b;
+            sc.draws = 1;
+            combos_.push_back(sc);
+        } else if (it != combo_index_.end()) {
+            ++combos_[it->second].draws;
+        }
+    }
     auto &sec = per_second_[static_cast<std::uint32_t>(now_us / 1'000'000u)];
     ++sec.draws;
     sec.vertices += d.count;

@@ -113,6 +113,8 @@ struct World {
     std::uint64_t max_virtual_us{20'000'000};
     std::map<std::string, std::uint64_t> site_first_time;
     std::vector<std::string> callback_log;
+    struct Press { std::uint32_t mask{}; std::uint64_t start_us{}, duration_us{}; std::string name; };
+    std::vector<Press> presses;
     std::vector<type0::Uid> transient_ids;                          // handler threads whose stacks can be reused
     struct GeDump { std::uint32_t id{}, words{}; std::vector<std::uint32_t> data; };
     std::vector<GeDump> ge_dumps; // argument blocks copied at sceKernelStartThread
@@ -421,13 +423,17 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
         if (r[4] != 0) {
             auto &m = g.rt->memory();
             m.store32(r[4] + 0, static_cast<std::uint32_t>(g.sched.now()));
-            m.store32(r[4] + 4, 0u);            // no buttons
+            std::uint32_t buttons = 0;
+            for (const auto &pr : g.presses) {
+                if (g.sched.now() >= pr.start_us && g.sched.now() < pr.start_us + pr.duration_us) buttons |= pr.mask;
+            }
+            m.store32(r[4] + 4, buttons);
             m.store8(r[4] + 8, 0x80u);          // analog stick centred
             m.store8(r[4] + 9, 0x80u);
             for (std::uint32_t i = 10; i < 16; ++i) m.store8(r[4] + i, 0u);
         }
         ret(1);
-        invent("controller: always neutral (no buttons, stick centred); 16-byte SceCtrlData layout assumed");
+        invent("controller: neutral unless a scripted --press is active; button bit values (START 0x8, CROSS 0x4000, ...) are from memory and unverified; 16-byte SceCtrlData layout assumed");
     } else if (imp.library == "sceAudio" && imp.nid == 0x2D53F36Eu) {
         // Unnamed import. The mixer thread calls it once per 512-sample mix buffer (the buffers are 0x800 bytes
         // apart and the game's SAS grain is 0x200 samples), so it is treated as a blocking audio output that
@@ -878,7 +884,7 @@ std::uint64_t run_all(std::uint64_t limit) {
 int main(int argc, char **argv) {
     try {
         if (argc < 3) {
-            std::fprintf(stderr, "usage: boot_trace <ELF/PRX> <trace.txt> [max_million_instructions] [yellow.fsd] [--iso image.iso] [--seconds N]\n");
+            std::fprintf(stderr, "usage: boot_trace <ELF/PRX> <trace.txt> [max_million_instructions] [yellow.fsd] [--iso image.iso] [--seconds N] [--press name@seconds[:ms]]...\n");
             return 2;
         }
         for (int i = 1; i + 1 < argc; ++i) {
@@ -892,6 +898,29 @@ int main(int argc, char **argv) {
                 argc -= 2;
                 break;
             }
+        }
+        for (int i = 1; i + 1 < argc;) {
+            if (std::string(argv[i]) == "--press") {
+                // --press name@seconds[:milliseconds], e.g. start@5 or cross@8:200
+                std::string spec = argv[i + 1];
+                static const std::map<std::string, std::uint32_t> names = {{"select", 0x1}, {"start", 0x8}, {"up", 0x10}, {"right", 0x20},
+                    {"down", 0x40}, {"left", 0x80}, {"l", 0x100}, {"r", 0x200}, {"triangle", 0x1000}, {"circle", 0x2000}, {"cross", 0x4000}, {"square", 0x8000}};
+                const auto at = spec.find('@');
+                const std::string nm = spec.substr(0, at);
+                World::Press pr;
+                pr.name = nm;
+                auto it = names.find(nm);
+                pr.mask = it != names.end() ? it->second : static_cast<std::uint32_t>(std::strtoul(nm.c_str(), nullptr, 0));
+                const std::string rest = at == std::string::npos ? "0" : spec.substr(at + 1);
+                const auto colon = rest.find(':');
+                pr.start_us = static_cast<std::uint64_t>(std::strtod(rest.substr(0, colon).c_str(), nullptr) * 1e6);
+                pr.duration_us = colon == std::string::npos ? 200000ull : static_cast<std::uint64_t>(std::strtod(rest.substr(colon + 1).c_str(), nullptr) * 1e3);
+                g.presses.push_back(pr);
+                for (int j = i; j + 2 < argc; ++j) argv[j] = argv[j + 2];
+                argc -= 2;
+                continue;
+            }
+            ++i;
         }
         for (int i = 1; i + 1 < argc; ++i) {
             if (std::string(argv[i]) == "--seconds") {
@@ -982,6 +1011,26 @@ int main(int argc, char **argv) {
                 g.trace << b;
                 if (!d.first_vertices.empty()) g.trace << " | " << d.first_vertices;
                 g.trace << "\n";
+            }
+        }
+        g.trace << "\n-- GE draw state combinations (non-zero registers in ranges 14-2F, 50-5F, C0-E9) --\n";
+        {
+            const auto &cs = g.ge.state_combos();
+            for (std::size_t i = 0; i < cs.size(); ++i) {
+                g.trace << "combo " << i << ": " << cs[i].draws << " draws, first " << cs[i].example << "\n";
+                if (i == 0) {
+                    g.trace << "  regs:";
+                    for (const auto &[c, v] : cs[i].regs) { char b[24]; std::snprintf(b, sizeof b, " %02X:%06X", c, v); g.trace << b; }
+                    g.trace << "\n";
+                } else {
+                    std::map<std::uint32_t, std::uint32_t> base, cur;
+                    for (const auto &[c, v] : cs[0].regs) base[c] = v;
+                    for (const auto &[c, v] : cs[i].regs) cur[c] = v;
+                    g.trace << "  differs from combo 0:";
+                    for (const auto &[c, v] : cur) if (!base.count(c) || base[c] != v) { char b[24]; std::snprintf(b, sizeof b, " %02X:%06X", c, v); g.trace << b; }
+                    for (const auto &[c, v] : base) if (!cur.count(c)) { char b[24]; std::snprintf(b, sizeof b, " -%02X", c); g.trace << b; }
+                    g.trace << "\n";
+                }
             }
         }
         g.trace << "\n-- virtual disc I/O (in order) --\n";
