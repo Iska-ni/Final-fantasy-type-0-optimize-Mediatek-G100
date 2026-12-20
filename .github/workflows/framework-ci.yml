@@ -28,8 +28,8 @@ jobs:
         run: python3 -m unittest discover -s profiles/type0/tests -v
       - name: Type-0 host kernel tests (g++ directly, no CMake)
         run: |
-          g++ -std=c++20 -O1 -Wall -Wextra -Iprofiles/type0/host/kernel profiles/type0/tests/host/host_tests.cpp \
-            profiles/type0/host/kernel/scheduler.cpp profiles/type0/host/kernel/disc_image.cpp -o host_tests
+          g++ -std=c++20 -O1 -Wall -Wextra -Iprofiles/type0/host/kernel -Iprofiles/type0/host/gpu profiles/type0/tests/host/host_tests.cpp \
+            profiles/type0/host/kernel/scheduler.cpp profiles/type0/host/kernel/disc_image.cpp profiles/type0/host/gpu/ge_analyzer.cpp -o host_tests
           ./host_tests
       - name: Configure framework only
         run: cmake -S . -B out/framework -G Ninja -DPSPRECOMP_PROFILE="" -DCMAKE_BUILD_TYPE=Release

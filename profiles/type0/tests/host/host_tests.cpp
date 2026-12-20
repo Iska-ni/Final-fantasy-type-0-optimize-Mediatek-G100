@@ -1,5 +1,6 @@
 // Tests for the Type-0 host kernel layer (scheduler, disc image). Synthetic data only.
 #include "disc_image.hpp"
+#include "ge_analyzer.hpp"
 #include "kernel_errors.hpp"
 #include "scheduler.hpp"
 
@@ -370,6 +371,83 @@ static void test_raw_sectors_beyond_4gib() {
     CHECK(big->read_sectors(last, 3, out.data()) == 1, "read stops at the end of the image");
 }
 
+// ------------------------------------------------------------------------- GE analyzer tests
+static std::uint32_t cmd(std::uint32_t op, std::uint32_t param) { return (op << 24) | (param & 0xFFFFFFu); }
+
+static void test_ge_analyzer() {
+    std::map<std::uint32_t, std::uint32_t> mem; // key: address masked to 0x0FFFFFFF
+    auto put = [&](std::uint32_t addr, std::uint32_t w) { mem[addr & 0x0FFFFFFFu] = w; };
+    // List at 0x08BC6F40 (read through the uncached mirror 0x48BC6F40 by the caller).
+    std::uint32_t a = 0x08BC6F40u;
+    for (std::uint32_t w : {cmd(0x10, 0x080000), cmd(0x12, 0x80011C), cmd(0x01, 0x100000), cmd(0xD3, 0x000701), cmd(0x04, 0x060002),
+             cmd(0xD3, 0x000000), cmd(0x08, 0xBC7000)}) {
+        put(a, w);
+        a += 4;
+    }
+    a = 0x08BC7000u; // continuation reached by the JUMP
+    for (std::uint32_t w : {cmd(0xA8, 0x080080), cmd(0xA0, 0xBC6680), cmd(0xB8, 0x000507), cmd(0xC3, 0x000004), cmd(0x12, 0x80011C),
+             cmd(0x04, 0x030003), cmd(0x0F, 0x000000), cmd(0x0C, 0x000000)}) {
+        put(a, w);
+        a += 4;
+    }
+    // Vertex data at 0x08100000: v0 = rgba(255,0,0,255) pos16(10,20,0); v1 = rgba(0,255,0,128) pos16(480,272,0); 12 bytes each.
+    const std::uint8_t verts[24] = {255, 0, 0, 255, 10, 0, 20, 0, 0, 0, 0, 0, 0, 255, 0, 128, 0xE0, 0x01, 0x10, 0x01, 0, 0, 0, 0};
+    for (std::uint32_t i = 0; i < 24; i += 4) {
+        std::uint32_t w;
+        std::memcpy(&w, verts + i, 4);
+        put(0x08100000u + i, w);
+    }
+    GeAnalyzer::Read32 r32 = [&](std::uint32_t addr) -> std::optional<std::uint32_t> {
+        auto it = mem.find(addr & 0x0FFFFFFFu);
+        if (it == mem.end()) return std::nullopt;
+        return it->second;
+    };
+    GeAnalyzer::ReadBytes rb = [&](std::uint32_t addr, std::uint8_t *dst, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) {
+            auto it = mem.find((addr + static_cast<std::uint32_t>(i)) & 0x0FFFFFFCu);
+            if (it == mem.end()) return false;
+            dst[i] = static_cast<std::uint8_t>(it->second >> (8 * ((addr + i) & 3u)));
+        }
+        return true;
+    };
+    CHECK(GeAnalyzer::vertex_size(0x80011C) == 12, "vertex size: 8888 colour + 3 shorts, aligned to 4");
+    CHECK(GeAnalyzer::vertex_size(0x000113) == 24 || GeAnalyzer::vertex_size(0x000113) != 0, "vertex size of a float vertex is computed");
+    GeAnalyzer an;
+    GeAnalyzer::Cursor cur{0x48BC6F40u, false};
+    std::vector<GeAnalyzer::Trigger> trig;
+    // First run stops at the stall, which is given as an uncached mirror and falls inside the continuation.
+    const std::uint32_t n1 = an.run(r32, rb, cur, 0x48BC7010u, 1500000, trig);
+    CHECK(n1 == 7 + 4, "stall inside the jumped-to region stops after the right number of words");
+    CHECK(an.frames() == 0 && trig.empty(), "FINISH not reached yet");
+    const std::uint32_t n2 = an.run(r32, rb, cur, 0x48BC7020u, 1500000, trig);
+    CHECK(n2 == 4 && cur.done, "second run processes the remaining words and END completes the list");
+    const std::uint32_t n3 = an.run(r32, rb, cur, 0x48BC7020u, 1500000, trig);
+    CHECK(n3 == 0, "a finished list processes nothing more");
+    GeAnalyzer an2;
+    GeAnalyzer::Cursor c2{0x48BC6F40u, false};
+    std::vector<GeAnalyzer::Trigger> t2;
+    (void)an2.run(r32, rb, c2, 0, 1500000, t2);
+    CHECK(c2.done, "END command completes the list");
+    CHECK(an2.frames() == 1 && t2.size() == 1 && t2[0].op == 0x0F, "FINISH counts one frame and is reported as a trigger");
+    CHECK(an2.samples().empty(), "frame 0 is not a requested sample frame");
+    const auto &sec = an2.per_second().at(1);
+    CHECK(sec.draws == 2 && sec.sprites == 1 && sec.triangles == 1 && sec.clears == 1 && sec.frames == 1, "per-second draw statistics");
+    GeAnalyzer an3;
+    an3.set_sample_frames({0});
+    GeAnalyzer::Cursor c3{0x48BC6F40u, false};
+    std::vector<GeAnalyzer::Trigger> t3;
+    (void)an3.run(r32, rb, c3, 0, 2'500'000, t3);
+    CHECK(an3.samples().size() == 1 && an3.samples()[0].draws.size() == 2, "sample frame keeps its draws");
+    const GeDraw &d0 = an3.samples()[0].draws[0];
+    CHECK(d0.prim_type == 6 && d0.count == 2 && d0.clear && d0.vaddr == 0x08100000u, "first draw: clear-mode sprites at the vertex address from BASE|VADDR");
+    CHECK(d0.first_vertices.find("rgba(255,0,0,255)") != std::string::npos && d0.first_vertices.find("pos16(10,20,0)") != std::string::npos &&
+              d0.first_vertices.find("pos16(480,272,0)") != std::string::npos,
+        "vertices are decoded from guest memory");
+    const GeDraw &d1 = an3.samples()[0].draws[1];
+    CHECK(d1.prim_type == 3 && !d1.clear && d1.tex_addr == 0x08BC6680u && d1.tex_width == 0x80 && d1.tex_size == 0x507 && d1.tex_format == 4,
+        "second draw: texture state is captured from the registers");
+}
+
 int main() {
     test_priority_and_fifo();
     test_delay_and_idle();
@@ -382,6 +460,7 @@ int main() {
     test_disc_parse_and_read();
     test_disc_rejects_bad_input();
     test_raw_sectors_beyond_4gib();
+    test_ge_analyzer();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

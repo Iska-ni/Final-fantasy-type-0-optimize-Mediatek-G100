@@ -18,6 +18,7 @@
 #include "psprecomp/nid_registry.hpp"
 #include "psprecomp/runtime.hpp"
 #include "disc_image.hpp"
+#include "ge_analyzer.hpp"
 #include "kernel_errors.hpp"
 #include "scheduler.hpp"
 
@@ -98,9 +99,11 @@ struct World {
     std::map<std::uint32_t, std::uint32_t> ge_list_stall;         // list id -> list start address
     std::uint32_t next_ge_list{1};
     std::uint64_t ge_total_words{};
+    std::uint64_t ge_events_not_listed{};
     struct GeCb { std::uint32_t signal_func{}, signal_arg{}, finish_func{}, finish_arg{}; };
     std::vector<GeCb> ge_callbacks;                                // index = id returned by sceGeSetCallback
-    struct GeListState { std::uint32_t start{}, next{}, cbid{}; bool done{}; };
+    struct GeListState { std::uint32_t start{}, cbid{}; type0::GeAnalyzer::Cursor cur; };
+    type0::GeAnalyzer ge;
     std::map<std::uint32_t, GeListState> ge_lists;
     struct SubIntr { std::uint32_t handler{}, arg{}; bool enabled{}; };
     std::map<std::uint32_t, SubIntr> vblank_handlers;              // handler number -> handler (interrupt 0x1E)
@@ -221,51 +224,51 @@ void run_transient(const std::string &name, std::uint32_t entry, std::uint32_t a
 void ge_capture(std::uint32_t list, std::uint32_t stall, std::uint32_t id, bool update) {
     auto &st = g.ge_lists[id];
     if (!update) {
-        st.start = st.next = list;
+        st.start = list;
+        st.cur = type0::GeAnalyzer::Cursor{list, false};
     }
-    std::map<std::uint32_t, std::uint32_t> hist;
-    std::uint32_t words = 0;
     auto &m = g.rt->memory();
-    const std::uint32_t limit = 200000;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> triggers; // (command, parameter) of FINISH(0x0F)/SIGNAL(0x0E)
-    for (std::uint32_t a = st.next; words < limit && m.contains(a, 4); a += 4) {
-        if (stall != 0 && a >= stall) break;
-        const std::uint32_t w = m.load32(a);
-        const std::uint32_t op = w >> 24;
-        ++hist[op];
-        ++words;
-        st.next = a + 4;
-        if (op == 0x0F || op == 0x0E) triggers.push_back({op, w & 0xFFFFFFu});
-        if (op == 0x0C) { // END (command numbers from memory of the GE command set; unverified)
-            st.done = true;
-            break;
-        }
-    }
-    for (const auto &[op, n] : hist) g.ge_opcodes[op] += n;
+    type0::GeAnalyzer::Read32 r32 = [&](std::uint32_t a) -> std::optional<std::uint32_t> {
+        if (!m.contains(a, 4)) return std::nullopt;
+        return m.load32(a);
+    };
+    type0::GeAnalyzer::ReadBytes rb = [&](std::uint32_t a, std::uint8_t *dst, std::size_t n) {
+        if (!m.contains(a, static_cast<std::uint32_t>(n))) return false;
+        for (std::size_t i = 0; i < n; ++i) dst[i] = m.load8(a + static_cast<std::uint32_t>(i));
+        return true;
+    };
+    std::vector<type0::GeAnalyzer::Trigger> triggers;
+    std::vector<std::uint32_t> rec;
+    const std::uint32_t words = g.ge.run(r32, rb, st.cur, stall, g.sched.now(), triggers, &rec);
     g.ge_total_words += words;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> top(hist.begin(), hist.end());
-    std::sort(top.begin(), top.end(), [](auto &a, auto &b) { return a.second > b.second; });
-    std::string t;
-    for (std::size_t i = 0; i < top.size() && i < 10; ++i) {
-        char b[40];
-        std::snprintf(b, sizeof b, "%02X:%u ", top[i].first, top[i].second);
-        t += b;
+    if (g.ge_events.size() < 60) {
+        std::map<std::uint32_t, std::uint32_t> hist;
+        for (std::uint32_t w : rec) ++hist[w >> 24];
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> top(hist.begin(), hist.end());
+        std::sort(top.begin(), top.end(), [](auto &x, auto &y) { return x.second > y.second; });
+        std::string t;
+        for (std::size_t i = 0; i < top.size() && i < 10; ++i) {
+            char b[40];
+            std::snprintf(b, sizeof b, "%02X:%u ", top[i].first, top[i].second);
+            t += b;
+        }
+        g.ge_events.push_back({list, stall, id, words, update, t});
+    } else {
+        ++g.ge_events_not_listed;
     }
-    g.ge_events.push_back({list, stall, id, words, update, t});
     if (words >= 90 && g.ge_dumps.size() < 3) {
         World::GeDump d;
         d.id = id;
         d.words = words;
-        std::uint32_t a = st.next - words * 4;
-        for (std::uint32_t i = 0; i < words && i < 220; ++i) d.data.push_back(m.load32(a + i * 4));
+        d.data = rec;
         g.ge_dumps.push_back(d);
     }
     // Deliver GE callbacks: only for lists that were enqueued with a valid callback id.
     if (st.cbid < g.ge_callbacks.size()) {
         const auto &cb = g.ge_callbacks[st.cbid];
-        for (const auto &[op, param] : triggers) {
-            if (op == 0x0F && cb.finish_func != 0) run_transient("GE finish callback", cb.finish_func, param & 0xFFFFu, cb.finish_arg);
-            if (op == 0x0E && cb.signal_func != 0) run_transient("GE signal callback", cb.signal_func, param & 0xFFFFu, cb.signal_arg);
+        for (const auto &tr : triggers) {
+            if (tr.op == 0x0F && cb.finish_func != 0) run_transient("GE finish callback", cb.finish_func, tr.param & 0xFFFFu, cb.finish_arg);
+            if (tr.op == 0x0E && cb.signal_func != 0) run_transient("GE signal callback", cb.signal_func, tr.param & 0xFFFFu, cb.signal_arg);
         }
     }
 }
@@ -922,6 +925,7 @@ int main(int argc, char **argv) {
             std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             g.disc["disc0:/psp_game/usrdir/yellow.fsd"] = {"yellow.fsd", data, data.size(), true, 0x100u};
         }
+        g.ge.set_sample_frames({1, 2, 3, 30, 100, 300, 500, 800});
         g.trace.open(argv[2]);
         g.trace << "module " << module->name << " v" << int(module->major_version) << "." << int(module->minor_version)
                 << " imports=" << imports.size() << " entry=" << hex(elf.runtime_entry(base)) << "\n";
@@ -942,7 +946,7 @@ int main(int argc, char **argv) {
         g.trace << "import calls: " << g.call_seq << " (" << g.counts.size() << " distinct of " << imports.size() << ")\n";
         g.trace << "module_start stopped runtime: " << (module_start_stopped ? "yes" : "no") << "\n";
         g.trace << "\n-- GE command lists captured (never executed) --\n";
-        g.trace << "events: " << g.ge_events.size() << ", words scanned: " << g.ge_total_words << "\n";
+        g.trace << "events: " << (g.ge_events.size() + g.ge_events_not_listed) << " (first " << g.ge_events.size() << " listed), words scanned: " << g.ge_total_words << "\n";
         for (std::size_t i = 0; i < g.ge_events.size() && i < 40; ++i) {
             const auto &e = g.ge_events[i];
             g.trace << (e.update ? "update" : "enqueue") << " id=" << e.id << " list=" << hex(e.list) << " stall=" << hex(e.stall) << " words=" << e.words << " top commands (cmd:count) " << e.top << "\n";
@@ -957,9 +961,29 @@ int main(int argc, char **argv) {
             }
             g.trace << "\n";
         }
-        g.trace << "opcode totals (cmd:count): ";
-        for (const auto &[op, n] : g.ge_opcodes) g.trace << std::hex << op << std::dec << ":" << n << " ";
-        g.trace << "\n";
+        g.trace << "command totals (cmd:count): ";
+        for (const auto &[op, n] : g.ge.command_counts()) g.trace << std::hex << op << std::dec << ":" << n << " ";
+        g.trace << "\n\n-- GE frame analysis (lists are analysed, never rendered) --\n";
+        g.trace << "frames finished: " << g.ge.frames() << "\n";
+        g.trace << "second | frames | draws | sprites | triangles | lines/points | clears | vertices | distinct textures\n";
+        for (const auto &[sec, st] : g.ge.per_second()) {
+            g.trace << sec << " | " << st.frames << " | " << st.draws << " | " << st.sprites << " | " << st.triangles << " | " << st.lines_points << " | "
+                    << st.clears << " | " << st.vertices << " | " << st.textures.size() << "\n";
+        }
+        static const char *prim_names[] = {"points", "lines", "line strip", "triangles", "triangle strip", "triangle fan", "sprites", "?"};
+        for (const auto &f : g.ge.samples()) {
+            g.trace << "\nsample frame " << f.frame << " at t=" << f.time_us << " us: " << f.draws.size() << " draws\n";
+            for (std::size_t i = 0; i < f.draws.size() && i < 70; ++i) {
+                const auto &d = f.draws[i];
+                char b[330];
+                std::snprintf(b, sizeof b, "  #%zu %s x%u vtype=0x%06X vsize=%u vaddr=0x%08X%s tex=0x%08X fmt=%u size=0x%X width=%u fb=0x%X%s", i,
+                    prim_names[d.prim_type & 7], d.count, d.vtype, d.vertex_size, d.vaddr, ((d.vtype >> 11) & 3u) ? " (indexed)" : "",
+                    (d.vtype & 3u) ? d.tex_addr : 0u, d.tex_format, d.tex_size, d.tex_width, d.fb_addr, d.clear ? " CLEAR" : "");
+                g.trace << b;
+                if (!d.first_vertices.empty()) g.trace << " | " << d.first_vertices;
+                g.trace << "\n";
+            }
+        }
         g.trace << "\n-- virtual disc I/O (in order) --\n";
         for (const auto &l : g.io_log) g.trace << l << "\n";
         g.trace << "\n-- final thread states --\n";

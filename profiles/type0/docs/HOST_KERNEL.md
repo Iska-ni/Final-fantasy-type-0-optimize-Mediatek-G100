@@ -25,6 +25,13 @@ The boot trace tool now schedules the game's threads with this scheduler instead
 
 Findings that only the scheduler could show: the game's **"AUDIO MIXER THREAD"** (priority 16, highest of the game threads) loops forever mixing 512-sample buffers (`sceSasCore:0x50A14DFC`) and handing them to `sceAudio:0x2D53F36E`. If that call returns at once, the mixer starves every other thread. It must block for the time the buffer takes to play. The trace models it as 512 samples at 44.1 kHz = 11,610 microseconds, which is an inference, not a verified value.
 
+## GE analyzer (`host/gpu/ge_analyzer.hpp/.cpp`)
+Reads graphics-engine command lists and reports what they would draw; it does not render. It tracks the register state, follows JUMP commands and the cached/uncached address mirrors, honours the stall pointer, counts frames at FINISH commands, and records every PRIM draw with its primitive type, count, vertex type, vertex address, texture state and a decoded first vertices (position, colour, texture coordinates). It keeps per-second statistics and a few sample frames.
+
+Tested (synthetic list with a jump, mirrored stall address, vertices in memory): the vertex size and decoding, JUMP following, stall handling, per-second statistics, clear and texture state capture. Breaking either the JUMP handling or the address-mirror folding makes tests fail. All command numbers are from memory of the GE command set and unverified as a whole; the ones used were cross-checked against the game's own lists.
+
+Unverified details: the exact bit layouts of the primitive-type and vertex-type parameters beyond what the captured lists confirmed, the texture format numbering, and everything not listed above. Not covered: bezier/spline patches, index-buffer decoding, call/return, bounding-box commands.
+
 ## Real ISO mode in `boot_trace`
 `boot_trace ... --iso image.iso` serves `disc0:` lookups and reads and the raw `umd0:/umd1:` device from the real image through `DiscImage` (file stat returns the real start sector; raw seeks and reads use 2048-byte sectors, an assumption). Checked here only against a small synthetic image built from `yellow.fsd` plus a stand-in package: the game looked up the package (start sector 131), sought to 206 = 131 + 75 and read one sector, which was served from the image. With that stand-in data the game then faulted while parsing it (a thread "CDevSd StreamHandler" had started), which is expected with garbage. The next step is running it on the phone against the real ISO.
 
