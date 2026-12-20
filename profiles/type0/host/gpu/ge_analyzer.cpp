@@ -143,6 +143,7 @@ void GeAnalyzer::draw(std::uint32_t param, std::uint64_t now_us, const ReadBytes
     else ++sec.lines_points;
     if (d.clear) ++sec.clears;
     if ((d.vtype & 3u) != 0) sec.textures.insert(static_cast<std::uint64_t>(d.tex_addr) | (static_cast<std::uint64_t>(d.tex_format) << 40));
+    if (draw_hook_) draw_hook_(reg_, d);
     frame_draws_.push_back(std::move(d));
 }
 
@@ -179,6 +180,7 @@ std::uint32_t GeAnalyzer::run(const Read32 &read32, const ReadBytes &read_bytes,
             auto &sec = per_second_[static_cast<std::uint32_t>(now_us / 1'000'000u)];
             ++sec.frames;
             if (sample_wanted_.count(frame_) != 0) samples_.push_back({frame_, now_us, frame_draws_});
+            if (frame_hook_) frame_hook_(frame_);
             ++frame_;
             frame_draws_.clear();
         } else if (op == 0x0C) {

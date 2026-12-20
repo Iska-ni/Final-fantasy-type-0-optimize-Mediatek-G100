@@ -8,7 +8,8 @@ set(TYPE0_PROFILE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 add_library(type0_kernel STATIC
     host/kernel/scheduler.cpp
     host/kernel/disc_image.cpp
-    host/gpu/ge_analyzer.cpp)
+    host/gpu/ge_analyzer.cpp
+    host/gpu/ge_soft_renderer.cpp)
 target_include_directories(type0_kernel PUBLIC host/kernel host/gpu)
 target_compile_features(type0_kernel PUBLIC cxx_std_20)
 

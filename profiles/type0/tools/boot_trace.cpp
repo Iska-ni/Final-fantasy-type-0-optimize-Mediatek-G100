@@ -19,6 +19,7 @@
 #include "psprecomp/runtime.hpp"
 #include "disc_image.hpp"
 #include "ge_analyzer.hpp"
+#include "ge_soft_renderer.hpp"
 #include "kernel_errors.hpp"
 #include "scheduler.hpp"
 
@@ -138,6 +139,8 @@ struct World {
 };
 
 World g;
+std::unique_ptr<type0::GeSoftRenderer> g_render;
+std::map<std::uint32_t, std::string> g_shots; // frame index -> PNG path
 std::unique_ptr<type0::DiscImage> g_iso;
 
 void dummy_function(Runtime &, AllegrexContext &) {}
@@ -884,7 +887,7 @@ std::uint64_t run_all(std::uint64_t limit) {
 int main(int argc, char **argv) {
     try {
         if (argc < 3) {
-            std::fprintf(stderr, "usage: boot_trace <ELF/PRX> <trace.txt> [max_million_instructions] [yellow.fsd] [--iso image.iso] [--seconds N] [--press name@seconds[:ms]]...\n");
+            std::fprintf(stderr, "usage: boot_trace <ELF/PRX> <trace.txt> [max_million_instructions] [yellow.fsd] [--iso image.iso] [--seconds N] [--press name@seconds[:ms]]... [--screenshot FRAME:file.png]...\n");
             return 2;
         }
         for (int i = 1; i + 1 < argc; ++i) {
@@ -916,6 +919,17 @@ int main(int argc, char **argv) {
                 pr.start_us = static_cast<std::uint64_t>(std::strtod(rest.substr(0, colon).c_str(), nullptr) * 1e6);
                 pr.duration_us = colon == std::string::npos ? 200000ull : static_cast<std::uint64_t>(std::strtod(rest.substr(colon + 1).c_str(), nullptr) * 1e3);
                 g.presses.push_back(pr);
+                for (int j = i; j + 2 < argc; ++j) argv[j] = argv[j + 2];
+                argc -= 2;
+                continue;
+            }
+            ++i;
+        }
+        for (int i = 1; i + 1 < argc;) {
+            if (std::string(argv[i]) == "--screenshot") { // --screenshot FRAME:path.png
+                const std::string spec = argv[i + 1];
+                const auto colon = spec.find(':');
+                if (colon != std::string::npos) g_shots[static_cast<std::uint32_t>(std::strtoul(spec.substr(0, colon).c_str(), nullptr, 10))] = spec.substr(colon + 1);
                 for (int j = i; j + 2 < argc; ++j) argv[j] = argv[j + 2];
                 argc -= 2;
                 continue;
@@ -955,6 +969,24 @@ int main(int argc, char **argv) {
             g.disc["disc0:/psp_game/usrdir/yellow.fsd"] = {"yellow.fsd", data, data.size(), true, 0x100u};
         }
         g.ge.set_sample_frames({1, 2, 3, 30, 100, 300, 500, 800});
+        if (!g_shots.empty()) {
+            g_render = std::make_unique<type0::GeSoftRenderer>([](std::uint32_t a, std::uint8_t *dst, std::size_t n) {
+                auto &m = g.rt->memory();
+                if (!m.contains(a, static_cast<std::uint32_t>(n))) return false;
+                for (std::size_t i = 0; i < n; ++i) dst[i] = m.load8(a + static_cast<std::uint32_t>(i));
+                return true;
+            });
+            g.ge.set_draw_hook([](const std::uint32_t *regs, const type0::GeDraw &d) { g_render->draw(regs, d); });
+            g.ge.set_frame_hook([](std::uint32_t frame) {
+                auto it = g_shots.find(frame);
+                if (it != g_shots.end()) {
+                    const type0::SoftImage *img = g_render->image(g_render->last_fb_key());
+                    const bool ok = img != nullptr && type0::GeSoftRenderer::write_png(it->second, *img);
+                    g.notes.push_back(std::string("screenshot of frame ") + std::to_string(frame) + (ok ? " written to " : " FAILED: ") + it->second);
+                }
+                g_render->frame_end();
+            });
+        }
         g.trace.open(argv[2]);
         g.trace << "module " << module->name << " v" << int(module->major_version) << "." << int(module->minor_version)
                 << " imports=" << imports.size() << " entry=" << hex(elf.runtime_entry(base)) << "\n";
@@ -1032,6 +1064,11 @@ int main(int argc, char **argv) {
                     g.trace << "\n";
                 }
             }
+        }
+        if (g_render) {
+            g.trace << "\n-- software renderer notes (things skipped or approximated) --\n";
+            for (const auto &[k, v] : g_render->notes) g.trace << v << " x " << k << "\n";
+            if (g_render->notes.empty()) g.trace << "(none)\n";
         }
         g.trace << "\n-- virtual disc I/O (in order) --\n";
         for (const auto &l : g.io_log) g.trace << l << "\n";

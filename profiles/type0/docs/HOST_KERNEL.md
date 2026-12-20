@@ -32,6 +32,11 @@ Tested (synthetic list with a jump, mirrored stall address, vertices in memory):
 
 Unverified details: the exact bit layouts of the primitive-type and vertex-type parameters beyond what the captured lists confirmed, the texture format numbering, and everything not listed above. Not covered: bezier/spline patches, index-buffer decoding, call/return, bounding-box commands.
 
+## Software renderer (`host/gpu/ge_soft_renderer.hpp/.cpp`)
+A deliberately small CPU renderer for the 2D draws seen so far, used to look at what the game shows (PNG screenshots) and as a prototype of the state-to-draw mapping the Vulkan renderer needs. It handles through-mode sprites and triangles, 16-bit/float positions, texture coordinates in texels, 8888/565/5551/4444 colours, direct and 4/8/16/32-bit palette textures with their palette formats, modulate/replace texture functions, scissor, alpha test, and blending with the usual source/destination factors. It counts what it skips or approximates (3D-transformed draws, indexed vertices, swizzled textures, DXT, other blend operations). It is not a PSP GPU emulator.
+
+Tested with hand-built scenes (clear, palette sprite with alpha test and blend, 50% blend, triangle coverage, PNG validity checked with Python's zlib); breaking the nibble order of 4-bit textures makes tests fail. Checked on real data: frame 3 of the game renders as a black screen with "Now Loading" fading in at the bottom right, matching what the draw analysis predicted.
+
 ## Real ISO mode in `boot_trace`
 `boot_trace ... --iso image.iso` serves `disc0:` lookups and reads and the raw `umd0:/umd1:` device from the real image through `DiscImage` (file stat returns the real start sector; raw seeks and reads use 2048-byte sectors, an assumption). Checked here only against a small synthetic image built from `yellow.fsd` plus a stand-in package: the game looked up the package (start sector 131), sought to 206 = 131 + 75 and read one sector, which was served from the image. With that stand-in data the game then faulted while parsing it (a thread "CDevSd StreamHandler" had started), which is expected with garbage. The next step is running it on the phone against the real ISO.
 

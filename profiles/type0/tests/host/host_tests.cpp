@@ -1,6 +1,7 @@
 // Tests for the Type-0 host kernel layer (scheduler, disc image). Synthetic data only.
 #include "disc_image.hpp"
 #include "ge_analyzer.hpp"
+#include "ge_soft_renderer.hpp"
 #include "kernel_errors.hpp"
 #include "scheduler.hpp"
 
@@ -449,6 +450,100 @@ static void test_ge_analyzer() {
         "second draw: texture state is captured from the registers");
 }
 
+// ------------------------------------------------------------------ software renderer tests
+static void test_soft_renderer() {
+    std::map<std::uint32_t, std::uint8_t> bytes;
+    auto put8 = [&](std::uint32_t a, std::uint8_t v) { bytes[a] = v; };
+    auto put16 = [&](std::uint32_t a, std::int16_t v) { put8(a, static_cast<std::uint8_t>(v & 0xFF)); put8(a + 1, static_cast<std::uint8_t>((v >> 8) & 0xFF)); };
+    GeAnalyzer::ReadBytes rb = [&](std::uint32_t a, std::uint8_t *dst, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) {
+            auto it = bytes.find(a + static_cast<std::uint32_t>(i));
+            if (it == bytes.end()) return false;
+            dst[i] = it->second;
+        }
+        return true;
+    };
+    // untextured vertex: rgba 8888 + pos16 (12 bytes, vtype 0x80011C)
+    auto put_vertex_plain = [&](std::uint32_t a, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t al, int x, int y) {
+        put8(a, r); put8(a + 1, g); put8(a + 2, b); put8(a + 3, al);
+        put16(a + 4, static_cast<std::int16_t>(x)); put16(a + 6, static_cast<std::int16_t>(y)); put16(a + 8, 0); put16(a + 10, 0);
+    };
+    // textured vertex: u16 uv + rgba + pos16 (16 bytes, vtype 0x80011E)
+    auto put_vertex_tex = [&](std::uint32_t a, int u, int v, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t al, int x, int y) {
+        put16(a, static_cast<std::int16_t>(u)); put16(a + 2, static_cast<std::int16_t>(v));
+        put8(a + 4, r); put8(a + 5, g); put8(a + 6, b); put8(a + 7, al);
+        put16(a + 8, static_cast<std::int16_t>(x)); put16(a + 10, static_cast<std::int16_t>(y)); put16(a + 12, 0); put16(a + 14, 0);
+    };
+    GeSoftRenderer sr(rb);
+    std::uint32_t regs[256]{};
+    GeDraw d;
+    d.prim_type = 6;
+    d.count = 2;
+    d.fb_addr = 0x88000;
+
+    // 1. clear: full screen to (10,20,30)
+    put_vertex_plain(0x1000, 10, 20, 30, 255, 0, 0);
+    put_vertex_plain(0x100C, 10, 20, 30, 255, 480, 272);
+    regs[0xD3] = 0x701;
+    d.vtype = 0x80011C; d.vaddr = 0x1000; d.vertex_size = GeAnalyzer::vertex_size(d.vtype);
+    sr.draw(regs, d);
+    const SoftImage *img = sr.image(0x88000);
+    CHECK(img != nullptr, "an image exists for the frame-buffer key");
+    CHECK(img && (img->rgba[5 * 480 + 5] & 0xFFFFFF) == (10u | (20u << 8) | (30u << 16)), "clear fills the whole buffer with the vertex colour");
+    CHECK(img && (img->rgba[271 * 480 + 479] & 0xFFFFFF) == (10u | (20u << 8) | (30u << 16)), "clear reaches the last pixel");
+
+    // 2. 4-bit palette texture 8x2: row 0 = 0,1,0,1,... row 1 = 1,0,1,0,...; entry 0 transparent, entry 1 opaque red.
+    regs[0xD3] = 0;
+    for (std::uint32_t i = 0; i < 4; ++i) put8(0x2000 + i, 0x10); // row 0: 4 bytes (8 texels): low nibble 0, high nibble 1
+    for (std::uint32_t i = 0; i < 4; ++i) put8(0x2004 + i, 0x01); // row 1: low nibble 1, high nibble 0
+    for (std::uint32_t i = 0; i < 64; ++i) put8(0x3000 + i, 0);   // palette entries 0..15 (8888)
+    put8(0x3004, 255); put8(0x3005, 0); put8(0x3006, 0); put8(0x3007, 255); // entry 1 = opaque red
+    put_vertex_tex(0x4000, 0, 0, 255, 255, 255, 255, 100, 100);
+    put_vertex_tex(0x4010, 8, 2, 255, 255, 255, 255, 108, 102);
+    d.vtype = 0x80011E; d.vaddr = 0x4000; d.vertex_size = GeAnalyzer::vertex_size(d.vtype);
+    d.tex_addr = 0x2000;
+    regs[0x1E] = 1; regs[0x21] = 1; regs[0x22] = 1;
+    regs[0xDB] = 0x000006;       // alpha test: greater than 0
+    regs[0xDF] = 0x32;           // blend: source alpha, one minus source alpha, add
+    regs[0xC3] = 4; regs[0xB8] = 0x103; regs[0xA8] = 8;
+    regs[0xB0] = 0x3000; regs[0xC5] = 0x00FF03; regs[0xC4] = 2; regs[0xC9] = 0x100; regs[0xC7] = 0x101;
+    sr.draw(regs, d);
+    img = sr.image(0x88000);
+    const std::uint32_t bg = 10u | (20u << 8) | (30u << 16);
+    CHECK(img && (img->rgba[100 * 480 + 100] & 0xFFFFFF) == bg, "transparent palette entry is dropped by the alpha test");
+    CHECK(img && (img->rgba[100 * 480 + 101] & 0xFFFFFF) == 255u, "opaque palette entry draws red");
+    CHECK(img && (img->rgba[101 * 480 + 100] & 0xFFFFFF) == 255u && (img->rgba[101 * 480 + 101] & 0xFFFFFF) == bg, "second texture row is mirrored as expected");
+
+    // 3. alpha blend: a half-transparent white sprite over the background
+    put_vertex_plain(0x5000, 255, 255, 255, 128, 200, 200);
+    put_vertex_plain(0x500C, 255, 255, 255, 128, 210, 210);
+    regs[0x1E] = 0;
+    d.vtype = 0x80011C; d.vaddr = 0x5000; d.vertex_size = GeAnalyzer::vertex_size(d.vtype); d.tex_addr = 0;
+    sr.draw(regs, d);
+    img = sr.image(0x88000);
+    const std::uint32_t px = img ? img->rgba[205 * 480 + 205] : 0;
+    CHECK((px & 0xFF) >= 130 && (px & 0xFF) <= 133 && ((px >> 8) & 0xFF) >= 137 && ((px >> 8) & 0xFF) <= 139, "blend 50% white over the background gives about (132,138,143)");
+
+    // 4. triangle coverage
+    put_vertex_plain(0x6000, 0, 255, 0, 255, 300, 100);
+    put_vertex_plain(0x600C, 0, 255, 0, 255, 320, 100);
+    put_vertex_plain(0x6018, 0, 255, 0, 255, 300, 120);
+    regs[0x21] = 0; regs[0x22] = 0;
+    d.prim_type = 3; d.count = 3; d.vaddr = 0x6000;
+    sr.draw(regs, d);
+    img = sr.image(0x88000);
+    CHECK(img && ((img->rgba[102 * 480 + 302] >> 8) & 0xFF) == 255, "pixel inside the triangle is filled");
+    CHECK(img && ((img->rgba[118 * 480 + 318] >> 8) & 0xFF) != 255, "pixel outside the triangle is untouched");
+
+    // 5. PNG file
+    const std::string path = "/tmp/type0_soft_test.png";
+    CHECK(GeSoftRenderer::write_png(path, *img), "PNG written");
+    std::FILE *f = std::fopen(path.c_str(), "rb");
+    std::uint8_t sig[8] = {};
+    if (f) { CHECK(std::fread(sig, 1, 8, f) == 8, "PNG readable"); std::fclose(f); }
+    CHECK(sig[0] == 0x89 && sig[1] == 'P' && sig[2] == 'N' && sig[3] == 'G', "PNG signature");
+}
+
 int main() {
     test_priority_and_fifo();
     test_delay_and_idle();
@@ -462,6 +557,7 @@ int main() {
     test_disc_rejects_bad_input();
     test_raw_sectors_beyond_4gib();
     test_ge_analyzer();
+    test_soft_renderer();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

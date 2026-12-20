@@ -64,6 +64,8 @@ class GeAnalyzer {
 public:
     using Read32 = std::function<std::optional<std::uint32_t>(std::uint32_t)>;
     using ReadBytes = std::function<bool(std::uint32_t, std::uint8_t *, std::size_t)>;
+    // Called for every PRIM with the full register file; used by the software renderer.
+    using DrawHook = std::function<void(const std::uint32_t *regs, const struct GeDraw &draw)>;
 
     struct Cursor {
         std::uint32_t next{};
@@ -79,6 +81,10 @@ public:
     std::uint32_t run(const Read32 &read32, const ReadBytes &read_bytes, Cursor &cursor, std::uint32_t stall,
         std::uint64_t now_us, std::vector<Trigger> &triggers, std::vector<std::uint32_t> *record = nullptr);
 
+    void set_draw_hook(DrawHook hook) { draw_hook_ = std::move(hook); }
+    // Called at every FINISH with the index of the frame that just ended.
+    using FrameHook = std::function<void(std::uint32_t frame)>;
+    void set_frame_hook(FrameHook hook) { frame_hook_ = std::move(hook); }
     void set_sample_frames(std::set<std::uint32_t> frames) { sample_wanted_ = std::move(frames); }
     std::uint32_t frames() const { return frame_; }
     const std::map<std::uint32_t, std::uint64_t> &command_counts() const { return command_counts_; }
@@ -100,6 +106,8 @@ private:
     std::map<std::uint32_t, GeSecondStats> per_second_;
     std::set<std::uint32_t> sample_wanted_{3, 100, 400, 800};
     std::vector<GeSampleFrame> samples_;
+    DrawHook draw_hook_;
+    FrameHook frame_hook_;
     std::vector<GeStateCombo> combos_;
     std::map<std::uint64_t, std::size_t> combo_index_;
 };

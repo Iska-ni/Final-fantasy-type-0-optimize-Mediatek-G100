@@ -74,6 +74,9 @@ Everything seen is 2D: "through" mode vertices (type 0x80011E: 16-bit texture co
 
 The tool now accepts scripted button presses (`--press start@5`, `--press cross@10:300` = name@seconds[:milliseconds]; button bit values are from memory) so that the game can be taken past this screen, and prints the distinct combinations of draw-state registers.
 
+## Run 11: scripted button presses did not move the game
+With START and CROSS pressed alternately at 5, 10, 15, 20, 25 and 30 seconds, 45 virtual seconds produced exactly the same frame statistics as before (30 frames per second, 8,400 draws per second, 6 textures, from second 2 to 44). So either the screen does not wait for those buttons, or something in the fake kernel keeps it there (for example the memory-stick status call, whose output is not filled in, or the assumed button bit values). Instead of guessing, the tool can now render frames to PNG (`--screenshot FRAME:file.png`) so the screen can be read.
+
 ## What this means for the runtime
 - It needs a real **thread scheduler** with priorities, semaphores, lightweight mutexes, event flags, sleep/wake (`sceKernelSleepThreadCB`), delay, and callbacks (power, exit, memory stick, UMD).
 - It needs **file I/O to the user's ISO**: `disc0:` paths with `sceIoGetstat` returning the file's **real start sector**, plus the **raw `umd1:` device** with sector-unit seeks and reads (the package is read this way), offsets above 2 GiB, all served from the picked file.
