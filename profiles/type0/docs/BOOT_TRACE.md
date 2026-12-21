@@ -85,6 +85,13 @@ With swizzled textures decoded, frames 120, 200 and 300 of the real run all show
 
 The game was waiting for a confirm button. This is a Japanese-region title, where circle is normally confirm; the earlier scripted presses used START and CROSS only. Circle has not been tried yet (bit value 0x2000, from memory). The game reads the controller with a request for 6 samples per call, and the tool answers with 1.
 
+## Run 14: circle works; the next screen is a memory-stick check
+Pressing circle (0x2000) moved the game off the autosave notice. Frames 250 to 1100 of the next run all show a new screen with the text "Media simpan belum dipasang." (storage media not inserted) and two choices, "Coba lagi" (try again, highlighted) and "Lanjutkan tanpa memuat" (continue without loading). Each circle press retried the check: the game called `sceIoDevctl("fatms0:", 0x02425823, ...)` about once per press. At start-up it had called the same device with 0x02415821 and a 4-byte input (looks like registering a callback for the memory-stick insert/eject callback "MemoryStickCallBack" it had just created).
+
+The game's code after the retry call (0x08841A0C onward) branches on a negative result, then loads the 32-bit value from the output buffer and tests whether it equals 1. The fake kernel left the output untouched. The tool now answers command 0x02425823 on `fatms0:` with success and 1 written to the output, and logs every `sceIoDevctl` with its arguments. The command names are not verified; the answer is justified by the game's own check.
+
+What is still unknown is what the game does next with the memory stick (probably it looks for save data under `ms0:`, which the fake kernel does not provide).
+
 ## What this means for the runtime
 - It needs a real **thread scheduler** with priorities, semaphores, lightweight mutexes, event flags, sleep/wake (`sceKernelSleepThreadCB`), delay, and callbacks (power, exit, memory stick, UMD).
 - It needs **file I/O to the user's ISO**: `disc0:` paths with `sceIoGetstat` returning the file's **real start sector**, plus the **raw `umd1:` device** with sector-unit seeks and reads (the package is read this way), offsets above 2 GiB, all served from the picked file.

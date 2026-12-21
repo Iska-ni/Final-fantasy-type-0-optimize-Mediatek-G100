@@ -670,6 +670,19 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
                 ret(got);
             }
         }
+    } else if (n == "sceIoDevctl") {
+        // sceIoDevctl(device, command, input, input size, output, output size): output is the 5th argument (t0).
+        const std::string dev = read_cstring(r[4]);
+        char line[300];
+        std::snprintf(line, sizeof line, "sceIoDevctl(\"%s\", cmd=0x%08X, in=%s len=%u, out=%s len=%u)", dev.c_str(), r[5], hex(r[6]).c_str(), r[7], hex(r[8]).c_str(), r[9]);
+        if (g.io_log.size() < 400) g.io_log.push_back(line);
+        if (r[5] == 0x02425823u && r[8] != 0 && r[9] >= 4) {
+            // The game then checks the result is not negative and that the 32-bit value at the output equals 1
+            // (code at 0x08841A0C..0x08841A28): 1 is treated as "memory stick inserted".
+            g.rt->memory().store32(r[8], 1u);
+            invent("sceIoDevctl(\"fatms0:\", 0x02425823): reports a memory stick present (writes 1 to the output); the game's own code tests for exactly that value, but the command's name is not verified");
+        }
+        ret(0);
     } else if (n == "sceIoDopen") {
         invent("sceIoDopen: always fails with 0x80010002");
         ret(0x80010002u);
