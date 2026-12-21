@@ -544,6 +544,64 @@ static void test_soft_renderer() {
     CHECK(sig[0] == 0x89 && sig[1] == 'P' && sig[2] == 'N' && sig[3] == 'G', "PNG signature");
 }
 
+static void test_soft_renderer_swizzle() {
+    // 32 x 16 texels, 8-bit palette indices, drawn 1:1; the swizzled copy must render identically to the linear one.
+    std::map<std::uint32_t, std::uint8_t> bytes;
+    auto idx = [](int x, int y) { return static_cast<std::uint8_t>((x * 7 + y * 13) & 0xFF); };
+    const std::uint32_t kStride = 32, kH = 16, kRowBlocks = kStride / 16;
+    for (std::uint32_t y = 0; y < kH; ++y) {
+        for (std::uint32_t x = 0; x < kStride; ++x) {
+            bytes[0x2000 + y * kStride + x] = idx(static_cast<int>(x), static_cast<int>(y));
+            const std::uint32_t off = ((y / 8) * kRowBlocks + x / 16) * 128 + (y % 8) * 16 + x % 16;
+            bytes[0x6000 + off] = idx(static_cast<int>(x), static_cast<int>(y));
+        }
+    }
+    for (std::uint32_t i = 0; i < 256; ++i) { // palette: entry i = (i, 255 - i, 0, 255)
+        bytes[0x3000 + i * 4] = static_cast<std::uint8_t>(i);
+        bytes[0x3000 + i * 4 + 1] = static_cast<std::uint8_t>(255 - i);
+        bytes[0x3000 + i * 4 + 2] = 0;
+        bytes[0x3000 + i * 4 + 3] = 255;
+    }
+    auto put16 = [&](std::uint32_t a, int v) { bytes[a] = static_cast<std::uint8_t>(v & 0xFF); bytes[a + 1] = static_cast<std::uint8_t>((v >> 8) & 0xFF); };
+    auto vertex = [&](std::uint32_t a, int u, int v, int x, int y) {
+        put16(a, u); put16(a + 2, v);
+        bytes[a + 4] = 255; bytes[a + 5] = 255; bytes[a + 6] = 255; bytes[a + 7] = 255;
+        put16(a + 8, x); put16(a + 10, y); put16(a + 12, 0); put16(a + 14, 0);
+    };
+    vertex(0x4000, 0, 0, 0, 0);
+    vertex(0x4010, 32, 16, 32, 16);
+    GeAnalyzer::ReadBytes rb = [&](std::uint32_t a, std::uint8_t *dst, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) {
+            auto it = bytes.find(a + static_cast<std::uint32_t>(i));
+            if (it == bytes.end()) return false;
+            dst[i] = it->second;
+        }
+        return true;
+    };
+    GeSoftRenderer sr(rb);
+    std::uint32_t regs[256]{};
+    regs[0x1E] = 1; regs[0xC3] = 5; regs[0xB8] = 0x405; regs[0xA8] = kStride; regs[0xB0] = 0x3000;
+    regs[0xC5] = 0x00FF03; regs[0xC4] = 32; regs[0xC9] = 0x100; regs[0xC7] = 0x101;
+    GeDraw d;
+    d.prim_type = 6; d.count = 2; d.vtype = 0x80011E; d.vaddr = 0x4000; d.vertex_size = GeAnalyzer::vertex_size(d.vtype);
+    d.fb_addr = 1; d.tex_addr = 0x2000;
+    sr.draw(regs, d);                                  // linear texture into buffer 1
+    regs[0xC2] = 1; d.fb_addr = 2; d.tex_addr = 0x6000;
+    sr.draw(regs, d);                                  // swizzled copy into buffer 2
+    const SoftImage *lin = sr.image(1), *swz = sr.image(2);
+    bool ok_linear = lin != nullptr, same = lin != nullptr && swz != nullptr;
+    for (int y = 0; ok_linear && y < 16; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            const std::uint32_t expect = idx(x, y) | ((255u - idx(x, y)) << 8);
+            if ((lin->rgba[static_cast<std::size_t>(y) * 480 + x] & 0xFFFFFF) != expect) ok_linear = false;
+            if (same && lin->rgba[static_cast<std::size_t>(y) * 480 + x] != swz->rgba[static_cast<std::size_t>(y) * 480 + x]) same = false;
+        }
+    }
+    CHECK(ok_linear, "linear 8-bit palette texture renders every texel with the right palette entry");
+    CHECK(same, "a swizzled copy of the texture renders identically to the linear one");
+    CHECK(sr.notes.count("swizzled texture (not decoded)") == 0, "swizzled textures are no longer reported as undecoded");
+}
+
 int main() {
     test_priority_and_fifo();
     test_delay_and_idle();
@@ -558,6 +616,7 @@ int main() {
     test_raw_sectors_beyond_4gib();
     test_ge_analyzer();
     test_soft_renderer();
+    test_soft_renderer_swizzle();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

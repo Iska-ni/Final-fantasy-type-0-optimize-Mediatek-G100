@@ -164,9 +164,9 @@ bool GeSoftRenderer::load_texture(const std::uint32_t *regs, const GeDraw &d, Te
     t.h = 1u << ((regs[0xB8] >> 8) & 0xF);
     t.stride = regs[0xA8] & 0xFFFF;
     if (t.stride == 0) t.stride = t.w;
-    if (regs[0xC2] & 1) ++notes["swizzled texture (not decoded)"];
+    t.swizzled = (regs[0xC2] & 1) != 0;
     char key[96];
-    std::snprintf(key, sizeof key, "%08X/%u/%ux%u/%u/%08X/%X", d.tex_addr, t.format, t.w, t.h, t.stride, ((regs[0xB1] & 0xF0000) << 8) | (regs[0xB0] & 0xFFFFFF), regs[0xC5]);
+    std::snprintf(key, sizeof key, "%08X/%u/%ux%u/%u/%08X/%X/%d", d.tex_addr, t.format, t.w, t.h, t.stride, ((regs[0xB1] & 0xF0000) << 8) | (regs[0xB0] & 0xFFFFFF), regs[0xC5], t.swizzled ? 1 : 0);
     auto it = tex_cache_.find(key);
     if (it != tex_cache_.end()) {
         t = it->second;
@@ -210,15 +210,28 @@ bool GeSoftRenderer::load_texture(const std::uint32_t *regs, const GeDraw &d, Te
 }
 
 std::uint32_t GeSoftRenderer::texel(const Tex &t, int x, int y) const {
-    const std::size_t idx = static_cast<std::size_t>(y) * t.stride + static_cast<std::size_t>(x);
+    // Bits per texel for each format; palette formats 4/5/6/7 index with 4/8/16/32 bits.
+    static const std::uint32_t bits_for[] = {16, 16, 16, 32, 4, 8, 16, 32};
+    const std::uint32_t bits = bits_for[t.format & 7];
+    // Byte offset (and nibble) of the texel inside the stored data.
+    std::size_t byte;
+    const std::uint32_t xb = static_cast<std::uint32_t>(x) * bits / 8;
+    if (!t.swizzled) {
+        byte = static_cast<std::size_t>(y) * (t.stride * bits / 8) + xb;
+    } else {
+        // 16-byte x 8-row blocks, stored left to right, top to bottom.
+        const std::uint32_t row_blocks = (t.stride * bits / 8) / 16;
+        byte = (static_cast<std::size_t>(y / 8) * row_blocks + xb / 16) * 128 + static_cast<std::size_t>(y % 8) * 16 + xb % 16;
+    }
+    if (byte + (bits >= 8 ? bits / 8 : 1) > t.data.size()) return 0;
     std::uint32_t raw = 0;
     switch (t.format) {
-    case 0: case 1: case 2: return decode_color(&t.data[idx * 2], t.format);
-    case 3: return decode_color(&t.data[idx * 4], 3);
-    case 4: raw = (t.data[idx / 2] >> ((idx & 1) * 4)) & 0xF; break;
-    case 5: raw = t.data[idx]; break;
-    case 6: raw = t.data[idx * 2] | (t.data[idx * 2 + 1] << 8); break;
-    case 7: raw = t.data[idx * 4] | (t.data[idx * 4 + 1] << 8); break;
+    case 0: case 1: case 2: return decode_color(&t.data[byte], t.format);
+    case 3: return decode_color(&t.data[byte], 3);
+    case 4: raw = (t.data[byte] >> ((x & 1) * 4)) & 0xF; break;
+    case 5: raw = t.data[byte]; break;
+    case 6: raw = t.data[byte] | (t.data[byte + 1] << 8); break;
+    case 7: raw = t.data[byte] | (t.data[byte + 1] << 8); break;
     default: return 0;
     }
     const std::uint32_t entry = (((raw >> t.clut_shift) & t.clut_mask) + t.clut_start * 16u);

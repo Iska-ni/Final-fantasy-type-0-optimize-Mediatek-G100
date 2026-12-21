@@ -8,7 +8,8 @@
 // 8888/565/5551/4444 colours), sprites, triangles/strips/fans, clear mode, scissor, nearest sampling, wrap/clamp,
 // texture formats 565/5551/4444/8888 and palette 4/8/16/32-bit (palette formats 565/5551/4444/8888),
 // texture functions modulate/decal/replace, alpha test, blending with the source/destination factors listed in the .cpp.
-// Not supported: 3D transform, indexed vertices, swizzled textures, DXT, depth/stencil, lighting, fog, dithering.
+// Swizzled textures use the 16-byte x 8-row block layout (command 0xC2 bit 0).
+// Not supported: 3D transform, indexed vertices, DXT, depth/stencil, lighting, fog, dithering.
 #include "ge_analyzer.hpp"
 
 #include <cstdint>
@@ -49,6 +50,7 @@ private:
         std::vector<std::uint8_t> data;
         std::vector<std::uint32_t> clut;
         std::uint32_t w{}, h{}, stride{}, format{}, clut_shift{}, clut_mask{}, clut_start{}, clut_format{};
+        bool swizzled{};
     };
     bool fetch_vertices(const GeDraw &d, std::vector<Vtx> &out);
     bool load_texture(const std::uint32_t *regs, const GeDraw &d, Tex &t);
