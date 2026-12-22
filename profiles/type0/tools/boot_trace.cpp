@@ -114,6 +114,8 @@ struct World {
     std::uint64_t max_virtual_us{20'000'000};
     std::map<std::string, std::uint64_t> site_first_time;
     std::vector<std::string> callback_log;
+    std::map<std::uint32_t, std::map<std::string, std::map<std::uint32_t, std::uint32_t>>> pc_samples; // 5 s window -> thread -> pc -> samples
+    std::map<std::uint32_t, std::map<std::string, std::uint64_t>> window_calls;                        // 5 s window -> import -> calls
     struct Press { std::uint32_t mask{}; std::uint64_t start_us{}, duration_us{}; std::string name; };
     std::vector<Press> presses;
     std::vector<type0::Uid> transient_ids;                          // handler threads whose stacks can be reused
@@ -353,6 +355,24 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
         }
         ret(static_cast<std::uint32_t>(res.value));
         invent("event flags: wait mode bits assumed 0x01 any, 0x10 clear all, 0x20 clear waited bits; the pattern is written to the out pointer when the wait ends");
+    } else if (n == "sceMpegQueryMemSize") {
+        ret(0x10000u);
+        invent("sceMpegQueryMemSize: returns 0x10000 (value from memory of the PSP movie library, NOT verified; it only needs to be non-zero for the game's allocation to succeed)");
+    } else if (n == "sceMpegRingbufferQueryMemSize") {
+        ret(r[4] * 2104u);
+        invent("sceMpegRingbufferQueryMemSize: packets x 2104 bytes (2048 data + 56 header; from memory, NOT verified)");
+    } else if (n == "sceMpegQueryAtracEsSize") {
+        if (r[5] != 0) g.rt->memory().store32(r[5], 2112u);
+        if (r[6] != 0) g.rt->memory().store32(r[6], 8192u);
+        ret(0);
+        invent("sceMpegQueryAtracEsSize: writes 2112 and 8192 (audio elementary stream and output sizes, from memory, NOT verified)");
+    } else if (n == "sceMpegCreate") {
+        if (r[4] != 0) g.rt->memory().store32(r[4], r[5]); // *mpeg = data pointer (assumed handle)
+        ret(0);
+        invent("sceMpegCreate: stores the work-area pointer as the movie handle; nothing is actually decoded");
+    } else if (n == "sceMpegMallocAvcEsBuf") {
+        ret(1);
+        invent("sceMpegMallocAvcEsBuf: returns the non-zero handle 1");
     } else if (n == "sceKernelCreateThread") {
         const std::uint32_t stack_size = r[7] ? r[7] : 0x4000u;
         const type0::Uid id = g.sched.create_thread(peek_string(r[4]), r[5], static_cast<int>(r[6]), stack_size);
@@ -750,6 +770,7 @@ bool handle_import(AllegrexContext &ctx, const std::string &label) {
     g.last_import = display + " ra=" + hex(ctx.gpr[31]);
     ++g.call_seq;
     ++g.counts[display];
+    ++g.window_calls[static_cast<std::uint32_t>(g.sched.now() / 5'000'000u)][display];
     if (g.seen.insert(display).second) g.first_seen_order.push_back(display);
     if (g.call_seq <= 600 || (g.trace_lines < 20000 && ++g.logged[display] <= 60)) {
         g.trace << "#" << g.call_seq << " t=" << g.sched.now() << "us [" << label << "] " << display << " (" << imp.library << ") "
@@ -868,6 +889,12 @@ std::uint64_t run_all(std::uint64_t limit) {
         if (g.rt->stopped()) {
             g.notes.push_back(label + ": runtime stopped: " + g.rt->stop_reason() + " at pc=" + hex(ctx.pc));
             break;
+        }
+        {
+            const auto *ti = g.sched.thread(id);
+            if (ti != nullptr && ti->name != "vblank handler" && ti->name.rfind("GE ", 0) != 0) {
+                ++g.pc_samples[static_cast<std::uint32_t>(g.sched.now() / 5'000'000u)][ti->name][ctx.pc];
+            }
         }
         if (exit == InterpreterExit::Budget) {
             if (g.sched.preempt_requested()) g.sched.preempt();
@@ -1094,6 +1121,43 @@ int main(int argc, char **argv) {
             g.trace << thread_label(id) << " state=" << st[static_cast<int>(t->state)];
             if (t->state == type0::ThreadState::Waiting) g.trace << " waiting on " << wr[static_cast<int>(t->wait)] << " " << hex(t->wait_object);
             g.trace << " pc=" << hex(gc.ctx.pc) << " ra=" << hex(gc.ctx.gpr[31]) << "\n";
+        }
+        g.trace << "\n-- return-address candidates on each thread's stack (innermost first; a word in the code range whose previous-but-one instruction is a call) --\n";
+        for (const auto &[id, gc] : g.gctx) {
+            const auto *t = g.sched.thread(id);
+            if (t == nullptr || t->name == "vblank handler" || t->name.rfind("GE ", 0) == 0 || t->name == "module_start") continue;
+            g.trace << thread_label(id) << " pc=" << hex(gc.ctx.pc) << " ra=" << hex(gc.ctx.gpr[31]) << " :";
+            int found = 0;
+            auto &m = g.rt->memory();
+            for (std::uint32_t a = gc.ctx.gpr[29]; found < 14 && a < gc.ctx.gpr[29] + 0x2000 && m.contains(a, 4); a += 4) {
+                const std::uint32_t v = m.load32(a);
+                if ((v & 3u) != 0 || v < 0x08804000u || v >= 0x08C90780u || !m.contains(v - 8, 4)) continue;
+                const std::uint32_t prev = m.load32(v - 8);
+                if ((prev >> 26) == 3u || (prev & 0xFC00003Fu) == 9u) { // jal or jalr
+                    g.trace << " " << hex(v);
+                    ++found;
+                }
+            }
+            g.trace << "\n";
+        }
+        g.trace << "\n-- where each thread spends its time: top program counters per 5 second window (samples taken every 20,000 instructions) --\n";
+        for (const auto &[win, threads] : g.pc_samples) {
+            g.trace << "window " << win * 5 << "-" << win * 5 + 5 << " s:\n";
+            for (const auto &[tname, pcs] : threads) {
+                std::uint64_t total = 0;
+                for (const auto &[pc, n] : pcs) total += n;
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> v(pcs.begin(), pcs.end());
+                std::sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.second > b.second; });
+                g.trace << "  " << tname << " (" << total << " samples):";
+                for (std::size_t i = 0; i < v.size() && i < 4; ++i) g.trace << " " << hex(v[i].first) << "x" << v[i].second;
+                g.trace << "\n";
+            }
+            const auto &calls = g.window_calls[win];
+            std::vector<std::pair<std::string, std::uint64_t>> cv(calls.begin(), calls.end());
+            std::sort(cv.begin(), cv.end(), [](auto &a, auto &b) { return a.second > b.second; });
+            g.trace << "  import calls in this window:";
+            for (std::size_t i = 0; i < cv.size() && i < 8; ++i) g.trace << " " << cv[i].first << "x" << cv[i].second;
+            g.trace << "\n";
         }
         g.trace << "transient interrupt/callback threads run: " << g.transient_count << " (stacks allocated: " << g.transient_stacks_allocated << ")\n";
         for (const auto &c : g.callback_log) g.trace << "  " << c << "\n";

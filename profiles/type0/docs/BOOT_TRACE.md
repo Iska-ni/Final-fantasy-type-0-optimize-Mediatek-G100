@@ -92,6 +92,13 @@ The game's code after the retry call (0x08841A0C onward) branches on a negative 
 
 What is still unknown is what the game does next with the memory stick (probably it looks for save data under `ms0:`, which the fake kernel does not provide).
 
+## Run 15: logos reached; movie set-up fails because of a fake-kernel bug
+Screenshots from the real run (virtual time, 30 frames per second): frame 250 (about 8 s) is the English anti-piracy WARNING screen; frame 400 (13 s) the SQUARE ENIX logo; frame 550 (18 s) the FABULA NOVA CRYSTALLIS FINAL FANTASY logo; frames 700 to 1150 (23 to 38 s) are black. Timeline from the trace: at 5.07 s and 5.24 s the game starts the save-data utility twice (the fake kernel answers "nothing running" and the game carries on); it sets up movie playback at 19.5 s (`sceMpegQueryMemSize`, `sceMpegRingbufferQueryMemSize`, `sceMpegRingbufferConstruct`, `sceMpegCreate`, `sceMpegMallocAvcEsBuf`, `sceMpegQueryAtracEsSize`); then from 21 s there is one untextured draw per frame and no more movie calls.
+
+The code after `sceMpegQueryAtracEsSize` (return address 0x08849428) allocates several buffers with the game's own allocator and jumps to a clean-up path whenever an allocation returns 0; the next import it would call is `sceMpegInitAu`, which never appears. The fake kernel returned 0 for the three MPEG size queries, so the game asked for 0-byte buffers. The tool now answers those queries with non-zero values from memory of the movie library (0x10000, packets x 2104, 2112 and 8192; none verified). Whether this was the whole story is confirmed only if `sceMpegInitAu` appears in the next run.
+
+New diagnostics in the tool: per-thread program-counter hot spots per 5-second window, the busiest imports per window, and a scan of each thread's stack for return addresses (the call chain at the stall).
+
 ## What this means for the runtime
 - It needs a real **thread scheduler** with priorities, semaphores, lightweight mutexes, event flags, sleep/wake (`sceKernelSleepThreadCB`), delay, and callbacks (power, exit, memory stick, UMD).
 - It needs **file I/O to the user's ISO**: `disc0:` paths with `sceIoGetstat` returning the file's **real start sector**, plus the **raw `umd1:` device** with sector-unit seeks and reads (the package is read this way), offsets above 2 GiB, all served from the picked file.
