@@ -118,7 +118,11 @@ struct World {
     std::map<std::uint32_t, std::map<std::string, std::uint64_t>> window_calls;                        // 5 s window -> import -> calls
     struct Press { std::uint32_t mask{}; std::uint64_t start_us{}, duration_us{}; std::string name; };
     std::vector<Press> presses;
-    std::vector<type0::Uid> transient_ids;                          // handler threads whose stacks can be reused
+    std::vector<type0::Uid> transient_ids;
+    std::map<type0::Uid, std::uint32_t> transient_a2;
+    std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> callbacks; // cbid -> (function, argument)
+    std::uint32_t next_cb{0x2000};
+    std::vector<std::uint32_t> peeks;                          // handler threads whose stacks can be reused
     struct GeDump { std::uint32_t id{}, words{}; std::vector<std::uint32_t> data; };
     std::vector<GeDump> ge_dumps; // argument blocks copied at sceKernelStartThread
     std::vector<std::string> io_log;
@@ -203,7 +207,7 @@ void invent(const std::string &what) {
 bool starts_with(const std::string &s, const char *p) { return s.rfind(p, 0) == 0; }
 
 // Starts a short-lived thread at the highest priority that runs a guest callback/interrupt handler to completion.
-void run_transient(const std::string &name, std::uint32_t entry, std::uint32_t a0, std::uint32_t a1) {
+void run_transient(const std::string &name, std::uint32_t entry, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2 = 0) {
     const type0::Uid id = g.sched.create_thread(name, entry, 0, 0x4000u);
     std::uint32_t stack = 0;
     for (const type0::Uid old : g.transient_ids) { // reuse the stack of a finished handler thread
@@ -219,6 +223,7 @@ void run_transient(const std::string &name, std::uint32_t entry, std::uint32_t a
     if (g.stack_base[id] == 0) throw std::runtime_error("out of memory for a handler thread stack");
     g.transient_ids.push_back(id);
     (void)g.sched.start_thread(id, a0, a1);
+    g.transient_a2[id] = a2;
     ++g.transient_count;
     if (g.transient_ids.size() > 64) {
         g.transient_ids.erase(std::remove_if(g.transient_ids.begin(), g.transient_ids.end(), [](type0::Uid u) { return g.stack_base[u] == 0; }), g.transient_ids.end());
@@ -355,6 +360,20 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
         }
         ret(static_cast<std::uint32_t>(res.value));
         invent("event flags: wait mode bits assumed 0x01 any, 0x10 clear all, 0x20 clear waited bits; the pattern is written to the out pointer when the wait ends");
+    } else if (n == "sceKernelCreateCallback") {
+        const std::uint32_t cbid = g.next_cb++;
+        g.callbacks[cbid] = {r[5], r[6]};
+        ret(cbid);
+        invent("sceKernelCreateCallback: returns an id; the callback function is run only when a delivery is triggered below (UMD and memory-stick callbacks); other callbacks never run");
+    } else if (n == "sceUmdRegisterUMDCallBack") {
+        auto it = g.callbacks.find(r[4]);
+        if (it != g.callbacks.end()) {
+            // The game's callback (0x0885CE5C) tests the status argument for bit 2 (present), 0x20 (ready) and 0x10 (inited)
+            // and then sets its "ready" flag. 0x32 = 0x02 | 0x10 | 0x20, the same value the fake drive status already reports.
+            run_transient("UMD callback", it->second.first, 1u, 0x32u, it->second.second);
+        }
+        ret(0);
+        invent("sceUmdRegisterUMDCallBack: the callback is run once with drive status 0x32 (present, inited, ready); the real kernel's argument order and timing are NOT verified, the status bits are taken from the game's own callback code");
     } else if (n == "sceMpegQueryMemSize") {
         ret(0x10000u);
         invent("sceMpegQueryMemSize: returns 0x10000 (value from memory of the PSP movie library, NOT verified; it only needs to be non-zero for the game's allocation to succeed)");
@@ -696,6 +715,14 @@ void fake_kernel(const ImportInfo &imp, AllegrexContext &ctx, std::uint32_t stub
         char line[300];
         std::snprintf(line, sizeof line, "sceIoDevctl(\"%s\", cmd=0x%08X, in=%s len=%u, out=%s len=%u)", dev.c_str(), r[5], hex(r[6]).c_str(), r[7], hex(r[8]).c_str(), r[9]);
         if (g.io_log.size() < 400) g.io_log.push_back(line);
+        if (r[5] == 0x02415821u && r[6] != 0 && r[7] >= 4) {
+            auto it = g.callbacks.find(g.rt->memory().load32(r[6]));
+            if (it != g.callbacks.end()) {
+                // The memory-stick callback (0x088090F0) needs a non-zero argument and tests status bit 1 (inserted).
+                run_transient("memory stick callback", it->second.first, 0u, 1u, it->second.second);
+            }
+            invent("sceIoDevctl(\"fatms0:\", 0x02415821): registers the callback id in the input; the callback is run once with status 1 (inserted), as its own code expects; command name NOT verified");
+        }
         if (r[5] == 0x02425823u && r[8] != 0 && r[9] >= 4) {
             // The game then checks the result is not negative and that the 32-bit value at the output equals 1
             // (code at 0x08841A0C..0x08841A28): 1 is treated as "memory stick inserted".
@@ -854,6 +881,7 @@ std::uint64_t run_all(std::uint64_t limit) {
             gc.ctx.set_gpr(26, alloc(0x100u));
             gc.ctx.set_gpr(31, kExitAddress);
             gc.ctx.set_gpr(4, info->arg_size);
+            if (auto t2 = g.transient_a2.find(id); t2 != g.transient_a2.end()) gc.ctx.set_gpr(6, t2->second);
             gc.ctx.set_gpr(5, arg_addr != 0 ? arg_addr : info->arg_ptr);
             gc.init = true;
             g.trace << "--- t=" << g.sched.now() << "us starting " << label << " entry=" << hex(info->entry) << " prio=" << info->priority
@@ -927,7 +955,7 @@ std::uint64_t run_all(std::uint64_t limit) {
 int main(int argc, char **argv) {
     try {
         if (argc < 3) {
-            std::fprintf(stderr, "usage: boot_trace <ELF/PRX> <trace.txt> [max_million_instructions] [yellow.fsd] [--iso image.iso] [--seconds N] [--press name@seconds[:ms]]... [--screenshot FRAME:file.png]...\n");
+            std::fprintf(stderr, "usage: boot_trace <ELF/PRX> <trace.txt> [max_million_instructions] [yellow.fsd] [--iso image.iso] [--seconds N] [--press name@seconds[:ms]]... [--screenshot FRAME:file.png]... [--peek ADDR]...\n");
             return 2;
         }
         for (int i = 1; i + 1 < argc; ++i) {
@@ -959,6 +987,15 @@ int main(int argc, char **argv) {
                 pr.start_us = static_cast<std::uint64_t>(std::strtod(rest.substr(0, colon).c_str(), nullptr) * 1e6);
                 pr.duration_us = colon == std::string::npos ? 200000ull : static_cast<std::uint64_t>(std::strtod(rest.substr(colon + 1).c_str(), nullptr) * 1e3);
                 g.presses.push_back(pr);
+                for (int j = i; j + 2 < argc; ++j) argv[j] = argv[j + 2];
+                argc -= 2;
+                continue;
+            }
+            ++i;
+        }
+        for (int i = 1; i + 1 < argc;) {
+            if (std::string(argv[i]) == "--peek") { // print the 32-bit word at a guest address at the end of the run
+                g.peeks.push_back(static_cast<std::uint32_t>(std::strtoul(argv[i + 1], nullptr, 0)));
                 for (int j = i; j + 2 < argc; ++j) argv[j] = argv[j + 2];
                 argc -= 2;
                 continue;
@@ -1112,6 +1149,10 @@ int main(int argc, char **argv) {
         }
         g.trace << "\n-- virtual disc I/O (in order) --\n";
         for (const auto &l : g.io_log) g.trace << l << "\n";
+        if (!g.peeks.empty()) {
+            g.trace << "\n-- peeked guest memory words at the end of the run --\n";
+            for (std::uint32_t a : g.peeks) g.trace << hex(a) << " = " << (runtime.memory().contains(a, 4) ? hex(runtime.memory().load32(a)) : std::string("(unmapped)")) << "\n";
+        }
         g.trace << "\n-- final thread states --\n";
         for (const auto &[id, gc] : g.gctx) {
             const auto *t = g.sched.thread(id);
